@@ -29,10 +29,10 @@ export async function handle({ request, env, waitUntil }, options = {}) {
       ? body.contentType.trim().slice(0, 200)
       : "application/octet-stream";
   const size = Number(body.size);
-  // 提取码只接受"要不要"这个开关，具体值由服务端生成 4 位数字。
+  // 提取码只接受"要不要"这个开关，具体值由服务端生成 4 位小写字母/数字。
   // 统一成固定长度后，校验逻辑只剩一条，也不会出现"自设 32 位、对方输错"的沟通成本。
   if (body.passcode != null && typeof body.passcode !== "boolean") {
-    return fail("passcode 只接受布尔值：提取码由服务端生成 4 位数字，不接受自定义值");
+    return fail("passcode 只接受布尔值：提取码由服务端生成 4 位小写字母或数字，不接受自定义值");
   }
   const needsPasscode = body.passcode === true;
   const maxDownloads = body.maxDownloads == null ? 2 : Number(body.maxDownloads);

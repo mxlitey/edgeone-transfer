@@ -57,7 +57,9 @@ function render(info) {
     ${info.needsPasscode ? `
       <div class="field">
         <label for="pc">提取码</label>
-        <input id="pc" type="text" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="4 位数字">
+        <input id="pc" type="text" maxlength="4" autocomplete="off"
+               autocapitalize="off" autocorrect="off" spellcheck="false"
+               placeholder="4 位字母或数字">
       </div>` : ""}
 
     <div id="msg"></div>
@@ -73,17 +75,25 @@ function render(info) {
   if (info.downloadable) {
     $("#dlBtn").addEventListener("click", () => startDownload(info));
   }
+
+  // 提取码只含小写字母与数字。移动端输入法常把首字母自动大写，
+  // 这里边输入边归一化，让框里显示的就是真正会被提交的值——看得见，就不会对不上。
+  $("#pc")?.addEventListener("input", (event) => {
+    const el = event.target;
+    el.value = el.value.toLowerCase().replace(/[^a-z0-9]/g, "");
+  });
 }
 
 async function startDownload(info) {
   const btn = $("#dlBtn");
   const msg = $("#msg");
   const passcodeInput = $("#pc");
-  const passcode = passcodeInput ? passcodeInput.value.trim() : "";
+  const passcode = passcodeInput ? passcodeInput.value.trim().toLowerCase() : "";
 
-  // 提取码固定 4 位数字，先在本地拦一次，避免为一个格式错误白白消耗服务端限流额度
-  if (info.needsPasscode && !/^\d{4}$/.test(passcode)) {
-    msg.innerHTML = `<div class="alert alert-error">请输入 4 位数字提取码</div>`;
+  // 这里只做"看起来像不像 4 位"的粗筛，避免为一个明显不成立的输入白耗服务端限流额度。
+  // 具体字符集（不含 0 o 1 l）由服务端判定——前端复制一份规则迟早会和服务端分叉。
+  if (info.needsPasscode && !/^[a-z0-9]{4}$/.test(passcode)) {
+    msg.innerHTML = `<div class="alert alert-error">请输入 4 位提取码（小写字母或数字）</div>`;
     passcodeInput?.focus();
     return;
   }

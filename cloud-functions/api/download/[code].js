@@ -1,7 +1,7 @@
 import { getDb } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
 import { getConfig } from "../../lib/config.js";
-import { hashCode } from "../../lib/security.js";
+import { hashCode, normalizePasscode, isPasscodeShape } from "../../lib/security.js";
 import { json, fail, readJson, getIp, methodNotAllowed } from "../../lib/http.js";
 import { hitRateLimit } from "../../lib/rate.js";
 
@@ -19,8 +19,8 @@ async function handle({ request, params, env, waitUntil }) {
   if (!code) return fail("缺少短码", 404);
 
   const body = await readJson(request);
-  // 下载方输入的值；提取码本身由上传时服务端生成，这里只负责比对哈希
-  const submitted = typeof body.passcode === "string" ? body.passcode.trim() : "";
+  // 下载方输入的值；提取码本身由上传时服务端生成，这里只负责归一化后比对哈希
+  const submitted = normalizePasscode(body.passcode);
 
   const { data: row, error } = await db
     .from("transfers")
@@ -35,17 +35,26 @@ async function handle({ request, params, env, waitUntil }) {
 
   let passcodeHash = null;
   if (row.passcode_hash) {
-    // 提取码只有 4 位数字（1 万种组合），熵不足以抵抗穷举，安全全靠这两道限流：
-    // 按 IP+短码 限 8 次/10 分钟（挡单点爆破），
-    // 按短码整体限 30 次/10 分钟（挡换 IP 的分布式尝试）。
-    // 30 次/10 分钟意味着试完 1 万种要 55 小时，超过 24 小时有效期。
+    // 先做形状校验，再动限流：长度或字符集都不对的输入不可能是正确提取码，
+    // 让它先失败，就不会让一个打错字的人白耗掉自己的尝试额度。
+    if (!submitted) return json({ error: "需要提取码", requiresPasscode: true }, 401);
+    if (!isPasscodeShape(submitted)) {
+      return json(
+        { error: "提取码为 4 位小写字母或数字，不含 0 o 1 l", requiresPasscode: true },
+        400,
+      );
+    }
+
+    // 4 位、字符集 32 → 1,048,576 种组合，是纯数字（1 万）的 105 倍；但 4 位的安全
+    // 边界依然在限流上，不在强度上。两道限流各管一种攻击面：
+    // 按 IP+短码 8 次/10 分钟（挡单点爆破），按短码整体 30 次/10 分钟（挡换 IP 的分布式尝试）。
+    // 30 次/10 分钟 = 3 次/分钟，穷举全部组合需约 243 天，远超 24 小时有效期。
     const perIp = await hitRateLimit(db, `passcode:${ip}:${code}`, 8, 600);
     if (!perIp.allowed) return fail("尝试过于频繁，请 10 分钟后再试", 429);
 
     const perCode = await hitRateLimit(db, `passcode:code:${code}`, 30, 600);
     if (!perCode.allowed) return fail("该链接的提取码尝试次数过多，请 10 分钟后再试", 429);
 
-    if (!submitted) return json({ error: "需要提取码", requiresPasscode: true }, 401);
     passcodeHash = hashCode(submitted, cfg.tokenSecret);
     if (passcodeHash !== row.passcode_hash) {
       return json({ error: "提取码错误", requiresPasscode: true }, 403);

@@ -35,7 +35,7 @@ export const TOOLS = [
         passcode: {
           type: "boolean",
           description:
-            "是否需要提取码：true 时由服务端生成 4 位数字，随返回值的 passcode 字段给出（仅此一次，不落库明文）",
+            "是否需要提取码：true 时由服务端生成 4 位小写字母/数字（不含 0 o 1 l，避免看错），随返回值的 passcode 字段给出（仅此一次，不落库明文）",
         },
       },
       required: ["fileName", "size"],
