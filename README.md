@@ -19,7 +19,7 @@
 - **有效期固定 24 小时** — 到期后链接自动失效，存储由定时任务回收
 - **内置限流** — 网页上传 10 次/10 分钟/IP，API 上传 60 次/10 分钟/Key
 - **管理后台** — 查看全部文件、调整次数上限、延期一天、停用/启用、删除
-- **HTTP API 与云端 MCP** — 脚本与 AI 客户端可直接上传、查询、删除，MCP 端点就在站点上，无需本地进程
+- **云端 MCP** — AI 客户端与脚本可签发上传地址、查询、删除；端点就在站点上，无需本地进程
 
 ## 快速开始
 
@@ -67,7 +67,7 @@ npx edgeone makers dev
 |---|---|---|
 | `ADMIN_PASSWORD` | 是 | 管理后台密码，同时作为提取码哈希的 pepper |
 | `ADMIN_TOKEN_SECRET` | 否 | 管理令牌签名密钥，缺省沿用 `ADMIN_PASSWORD` |
-| `TRANSFER_API_KEYS` | 否 | 逗号分隔的 API Key；未配置时 v1 接口返回 503 |
+| `TRANSFER_API_KEYS` | 否 | 逗号分隔的 API Key，用于 MCP 鉴权；未配置时 `/api/mcp` 返回 503 |
 | `BLOB_STORE_NAME` | 否 | Blob 命名空间，默认 `transfers`，首次调用自动创建 |
 | `APP_BASE_URL` | 否 | 分享链接前缀；缺省取请求 origin |
 | `CRON_SECRET` | 否 | 配置后定时清理接口需带 `x-cron-secret` 头 |
@@ -82,11 +82,9 @@ npx edgeone makers deploy
 
 访问 `/` 上传一个几 MB 的文件，拿到 `/d/<code>` 链接；打开链接下载；用 `/admin` 与 `ADMIN_PASSWORD` 登录后台。
 
-## API 与 MCP
+## MCP
 
-`POST /api/v1/uploads` 申请上传地址，客户端直传后 `POST /api/v1/uploads/confirm` 确认；查询、列表、删除见 [`API.md`](./API.md)，其中包含 `curl` 示例与 MCP 客户端配置。
-
-MCP 端点为 `POST /api/mcp`，提供 5 个工具：
+程序化入口只有一个：云端 MCP 端点 `POST /api/mcp`，用 `X-API-Key` 鉴权，没有本地进程。提供 5 个工具：
 
 | 工具 | 作用 |
 |---|---|
@@ -96,7 +94,7 @@ MCP 端点为 `POST /api/mcp`，提供 5 个工具：
 | `list_transfers` | 分页浏览、按状态筛选、按文件名搜索 |
 | `delete_transfer` | 删除记录与对象 |
 
-因为文件字节不经过函数，调用方需要具备发 HTTP PUT 的能力（脚本、带终端的 AI 客户端均可）。**只会调用工具、无法执行 HTTP 的客户端不能上传文件**，这是能力边界：把文件内容塞进工具参数会撞上 6MB 请求体限制，且数 MB 的 base64 要变成模型的输出 token，实际可用性远低于理论值。
+上传流程是：签发地址 → 客户端 PUT 直传 → 确认。因为文件字节不经过函数，调用方需要具备发 HTTP PUT 的能力（脚本、带终端的 AI 客户端均可）。**只会调用工具、无法执行 HTTP 的客户端不能上传文件**，这是能力边界：把文件内容塞进工具参数会撞上 6MB 请求体限制，且数 MB 的 base64 要变成模型的输出 token，实际可用性远低于理论值。客户端配置与 `curl` 脚本示例见 [`API.md`](./API.md)。
 
 ## 项目结构
 
@@ -118,7 +116,6 @@ MCP 端点为 `POST /api/mcp`，提供 5 个工具：
 │       ├── file/[code].js          # 元信息查询
 │       ├── download/[code].js      # 校验 + 原子扣次 + 流式下载
 │       ├── admin/{login,files}.js  # 后台登录与文件管理
-│       ├── v1/…                    # HTTP API
 │       ├── mcp.js                  # 云端 MCP 端点（Streamable HTTP）
 │       └── cron/cleanup.js         # 全量回收 + 孤儿对账
 └── public/
@@ -144,7 +141,8 @@ MCP 端点为 `POST /api/mcp`，提供 5 个工具：
 
 - **单文件 25MB**：免费版 Blob 单值上限。升级专业版（512MB）需同步修改 `cloud-functions/lib/config.js` 的 `MAX_FILE_BYTES` 与 `public/assets/upload.js` 的 `MAX_BYTES`。
 - **免费版 Blob 总容量 1GB**，超出后上传失败。
-- **下载消耗函数数据传输额度**（免费版 5GB/月）。传 200MB 级文件时先到瓶颈的是 `maxDuration` 与流量，而不是存储上限。
+- **下载受 120 秒函数执行上限约束**：下载由函数流式代理，25MB 需要约 1.7 Mbps 以上带宽。链路更慢时会中途断流，而此时下载次数已经扣减（`claim_download` 在返回流之前执行）。上传不受此限——字节直传 Blob，不占函数时间。
+- **下载消耗函数数据传输额度**（免费版 5GB/月）。
 - **定时清理精度受平台限制**，因此只作为兜底；过期链接的失效由下载时的 `expires_at` 校验保证。
 - 若部署后静态页 404，在 `edgeone.json` 中补充 `"outputDirectory": "./public"`。
 
