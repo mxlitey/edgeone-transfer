@@ -57,7 +57,7 @@ function render(info) {
     ${info.needsPasscode ? `
       <div class="field">
         <label for="pc">提取码</label>
-        <input id="pc" type="text" maxlength="32" autocomplete="off" placeholder="请输入提取码">
+        <input id="pc" type="text" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="4 位数字">
       </div>` : ""}
 
     <div id="msg"></div>
@@ -81,8 +81,9 @@ async function startDownload(info) {
   const passcodeInput = $("#pc");
   const passcode = passcodeInput ? passcodeInput.value.trim() : "";
 
-  if (info.needsPasscode && !passcode) {
-    msg.innerHTML = `<div class="alert alert-error">请先输入提取码</div>`;
+  // 提取码固定 4 位数字，先在本地拦一次，避免为一个格式错误白白消耗服务端限流额度
+  if (info.needsPasscode && !/^\d{4}$/.test(passcode)) {
+    msg.innerHTML = `<div class="alert alert-error">请输入 4 位数字提取码</div>`;
     passcodeInput?.focus();
     return;
   }
@@ -90,6 +91,7 @@ async function startDownload(info) {
   btn.disabled = true;
   btn.textContent = "正在下载…";
   msg.innerHTML = "";
+  let started = false;
 
   try {
     const response = await fetch(`/api/download/${encodeURIComponent(code)}`, {
@@ -108,6 +110,8 @@ async function startDownload(info) {
       throw new Error((payload && payload.error) || `下载失败（HTTP ${response.status}）`);
     }
 
+    // 这里之后失败，说明响应已开始、字节没读完就断了
+    started = true;
     const blob = await response.blob();
     const fileName = filenameFromDisposition(response.headers.get("content-disposition")) || info.fileName;
 
@@ -136,7 +140,10 @@ async function startDownload(info) {
   } catch (error) {
     btn.disabled = false;
     btn.textContent = "下载文件";
-    msg.innerHTML = `<div class="alert alert-error">${escapeHtml(error.message)}</div>`;
+    // 字节流中断时服务端会把这次名额退回来，所以别让用户以为自己已经损失了一次
+    msg.innerHTML = started
+      ? `<div class="alert alert-error">下载中断，本次不计入下载次数，可直接重试。</div>`
+      : `<div class="alert alert-error">${escapeHtml(error.message)}</div>`;
   }
 }
 

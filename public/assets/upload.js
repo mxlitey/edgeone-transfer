@@ -139,7 +139,7 @@ submitBtn.addEventListener("click", async () => {
   progress.hidden = false;
   setProgress(0);
 
-  const passcode = $("#passcode").value.trim();
+  const needPasscode = $("#passcode").checked;
   const maxDownloads = Number($("#maxDownloads").value);
   const contentType = selectedFile.type || "application/octet-stream";
 
@@ -153,7 +153,7 @@ submitBtn.addEventListener("click", async () => {
         fileName: selectedFile.name,
         contentType,
         size: selectedFile.size,
-        passcode,
+        passcode: needPasscode,
         maxDownloads,
       },
     });
@@ -171,7 +171,8 @@ submitBtn.addEventListener("click", async () => {
       body: { code, size: selectedFile.size },
     });
 
-    showResult(done.shareUrl || init.shareUrl, passcode, maxDownloads);
+    // 提取码由服务端生成，明文只出现在 init 响应里，confirm 不再返回
+    showResult(done.shareUrl || init.shareUrl, init.passcode, maxDownloads);
   } catch (error) {
     // 对象已完整上传、只是确认失败时不要回收，重试 confirm 还能救回来
     if (!uploaded) await releaseUpload(code);

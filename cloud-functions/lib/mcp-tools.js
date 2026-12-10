@@ -32,7 +32,11 @@ export const TOOLS = [
           maximum: 10,
           description: "可下载次数上限，默认 2，最多 10",
         },
-        passcode: { type: "string", description: "可选，4-32 位提取码；设置后下载需输入" },
+        passcode: {
+          type: "boolean",
+          description:
+            "是否需要提取码：true 时由服务端生成 4 位数字，随返回值的 passcode 字段给出（仅此一次，不落库明文）",
+        },
       },
       required: ["fileName", "size"],
     },
@@ -92,7 +96,20 @@ export const TOOLS = [
   },
 ];
 
+// 免鉴权（无 API Key）只允许"产生内容"和"读一个自己已经知道的短码"。
+// 列表与删除必须持 Key：否则公开端点等于把全部文件和删除权交给任何人。
+const ADMIN_ONLY = new Set(["list_transfers", "delete_transfer"]);
+
+export function toolsFor(keyed) {
+  return keyed ? TOOLS : TOOLS.filter((tool) => !ADMIN_ONLY.has(tool.name));
+}
+
 export async function callTool(name, args = {}, ctx = {}) {
+  if (!ctx.keyed && ADMIN_ONLY.has(name)) {
+    throw new Error(
+      `工具 ${name} 需要 API Key：请在请求头带上 X-API-Key。免鉴权调用只允许上传与按短码查询。`,
+    );
+  }
   if (name === "create_upload_link") return createUploadLink(args, ctx);
   if (name === "confirm_upload") return confirmUploadTool(args, ctx);
   if (name === "get_transfer") return getTransfer(args, ctx);
@@ -121,7 +138,7 @@ function synthesizeRequest(original, body) {
 }
 
 async function createUploadLink(args, ctx) {
-  const { env, request, fingerprint } = ctx;
+  const { env, request } = ctx;
   const fileName = String(args.fileName || "").trim();
   if (!fileName) throw new Error("缺少 fileName");
 
@@ -132,15 +149,16 @@ async function createUploadLink(args, ctx) {
     fileName,
     contentType: args.contentType || "application/octet-stream",
     size,
-    passcode: typeof args.passcode === "string" ? args.passcode : "",
+    passcode: args.passcode === true,
     maxDownloads: args.maxDownloads ?? 2,
   });
 
-  const response = await createUploadIntent({ request: synthetic, env }, {
-    bucket: `mcp:${fingerprint || "anon"}`,
-    limit: 60,
-    windowSeconds: 600,
-  });
+  // 带 Key = 可信自动化，跳过限流；匿名则一个参数都不传，
+  // 让 handle() 落回默认桶 upload:<ip>——与网页共用同一份额度，不另开小灶。
+  const response = await createUploadIntent(
+    { request: synthetic, env },
+    ctx.keyed ? { skipRateLimit: true } : {},
+  );
 
   const data = await response.json();
   if (!response.ok) throw new Error(data?.error || `签发失败（HTTP ${response.status}）`);
@@ -161,8 +179,12 @@ async function confirmUploadTool(args, ctx) {
   if (!Number.isFinite(size) || size <= 0) throw new Error("size 必须为文件字节数（正整数）");
 
   const synthetic = synthesizeRequest(request, { code, size });
-  // API Key 已鉴权，来源 IP 不再作为确认条件（服务端出口 IP 可能漂移）
-  const response = await confirmUploadIntent({ request: synthetic, env }, { skipIpCheck: true });
+  // 持 Key 时来源 IP 不作为确认条件（服务端出口 IP 可能漂移）；
+  // 匿名调用保留 IP 校验——与网页一致，防止替别人确认上传。
+  const response = await confirmUploadIntent(
+    { request: synthetic, env },
+    ctx.keyed ? { skipIpCheck: true } : {},
+  );
 
   const data = await response.json();
   if (!response.ok) throw new Error(data?.error || `确认失败（HTTP ${response.status}）`);

@@ -53,6 +53,9 @@ h1,h2,h3,p{margin:0}
 .field input:focus,.field select:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
 .hint{font-size:11.5px;color:var(--faint);margin-top:6px}
 .static-value{height:40px;display:flex;align-items:center;padding:0 12px;border:1px dashed var(--border-strong);border-radius:9px;background:var(--bg);font-size:13.5px;color:var(--muted);font-weight:550}
+/* 复选框一行：与输入框同高，避免和 .field input 的 40px 通栏样式打架 */
+.field .toggle{display:flex;align-items:center;gap:8px;height:40px;padding:0 12px;border:1px solid var(--border-strong);border-radius:9px;background:#fff;font-size:13.5px;color:var(--text);cursor:pointer}
+.field .toggle input{width:15px;height:15px;margin:0;padding:0;accent-color:var(--accent);flex:0 0 auto;cursor:pointer}
 
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:44px;padding:0 20px;border:1px solid transparent;border-radius:10px;background:var(--accent);color:#fff;font-size:14px;font-weight:550;transition:.15s}
 .btn:hover{background:var(--accent-dark)}

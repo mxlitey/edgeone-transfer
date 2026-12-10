@@ -37,9 +37,12 @@
 
       <div class="options">
         <div class="field">
-          <label for="passcode">提取码（可选）</label>
-          <input id="passcode" type="text" maxlength="32" autocomplete="off" placeholder="留空则凭链接直接下载">
-          <div class="hint">4-32 位，设置后下载需输入</div>
+          <label for="passcode">提取码</label>
+          <label class="toggle" for="passcode">
+            <input type="checkbox" id="passcode">
+            <span>需要提取码</span>
+          </label>
+          <div class="hint">生成 4 位数字，仅显示一次</div>
         </div>
         <div class="field">
           <label for="maxDownloads">可下载次数</label>

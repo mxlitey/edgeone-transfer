@@ -1,5 +1,5 @@
-import { requireApiKey } from "../lib/auth.js";
-import { TOOLS, callTool } from "../lib/mcp-tools.js";
+import { resolveAuth } from "../lib/auth.js";
+import { toolsFor, callTool } from "../lib/mcp-tools.js";
 import { json, methodNotAllowed } from "../lib/http.js";
 
 /**
@@ -8,13 +8,14 @@ import { json, methodNotAllowed } from "../lib/http.js";
  * 无状态实现：每个 POST 独立处理，不签发 Mcp-Session-Id，也不提供 GET 长连接。
  * 这正好贴合 Serverless——函数实例随时回收，任何"服务端记住你"的设计都会碎。
  *
- * 鉴权复用站点的 X-API-Key，不另立一套，避免 MCP 与 HTTP API 出现权限口径分歧。
+ * 鉴权是可选的：不带 Key 也能用，此时上传配额与网页共用（同一 IP 同一份额度）；
+ * 带合法 Key 则视为可信自动化，跳过限流，并额外获得列表与删除权限。
  */
 const SUPPORTED_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18"];
 const LATEST_VERSION = "2025-06-18";
 const SERVER_INFO = { name: "edgeone-transfer", version: "1.0.0" };
 const INSTRUCTIONS =
-  "临时文件中转服务。上传流程：调 create_upload_link 拿预签名地址 → 用 PUT 上传文件字节（Content-Type 必须与返回的一致）→ 调 confirm_upload 完成。单文件上限 25MB，有效期固定 24 小时，分享链接形如 <站点>/d/<code>。另提供查询、列表、删除；删除不可恢复。文件字节不经过本接口，调用方需具备发 HTTP 请求的能力。";
+  "临时文件中转服务。上传流程：调 create_upload_link 拿预签名地址 → 用 PUT 上传文件字节（Content-Type 必须与返回的一致）→ 调 confirm_upload 完成。单文件上限 25MB，有效期固定 24 小时，分享链接形如 <站点>/d/<code>。提取码由服务端生成 4 位数字，可在 create_upload_link 传 passcode: true 开启，明文只在返回值里出现一次。未携带 API Key 时，上传配额与网页共用（每 IP 10 次 / 10 分钟），且不提供列表与删除工具；携带 X-API-Key 后不再限流并可用全部工具。删除不可恢复。文件字节不经过本接口，调用方需具备发 HTTP 请求的能力。";
 
 export async function onRequest({ request, env }) {
   // 无状态模式没有服务端推送流，也没有会话可删
@@ -23,7 +24,7 @@ export async function onRequest({ request, env }) {
   }
   if (request.method !== "POST") return methodNotAllowed(["POST"]);
 
-  const auth = requireApiKey(request, env);
+  const auth = resolveAuth(request, env);
   if (!auth.ok) {
     return respond(rpcError(null, -32001, auth.error), request, auth.status);
   }
@@ -40,7 +41,7 @@ export async function onRequest({ request, env }) {
     return respond(rpcError(null, -32600, "Empty batch"), request);
   }
 
-  const ctx = { env, request, fingerprint: auth.fingerprint };
+  const ctx = { env, request, keyed: auth.keyed };
   const results = [];
   for (const message of messages) {
     const result = await dispatch(message, ctx);
@@ -81,7 +82,9 @@ async function dispatch(message, ctx) {
       return rpcResult(id, {});
 
     case "tools/list":
-      return rpcResult(id, { tools: TOOLS });
+      // 匿名只看到上传与查询：把"做不到"的功能从清单里摘掉，
+      // 比让模型调一次再收到"需要 Key"更省一次往返，也不会误导它去试
+      return rpcResult(id, { tools: toolsFor(ctx.keyed) });
 
     case "tools/call": {
       const name = params?.name;

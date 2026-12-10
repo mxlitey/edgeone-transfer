@@ -2,11 +2,18 @@
 
 程序化访问只有一条带鉴权的入口：部署在站点自身的**云端 MCP**（`POST /api/mcp`）。网页用的上传、下载接口是公开的，属于内部实现，不承诺跨版本兼容。
 
-## 鉴权
+## 鉴权（可选）
+
+带 Key 是"提权"，不是"准入"——不带 Key 也能用，只是配额和工具范围不同：
+
+| 调用方式 | 上传配额 | 可用工具 |
+|---|---|---|
+| 不带 Key（匿名） | 与网页共用同一份额度：10 次 / 10 分钟 / IP | `create_upload_link`、`confirm_upload`、`get_transfer` |
+| 带合法 Key | 不限流 | 全部 5 个，含 `list_transfers` 与 `delete_transfer` |
 
 | 变量 | 说明 |
 |---|---|
-| `TRANSFER_API_KEYS` | 逗号分隔的 Key 列表，例如 `key_a,key_b`。未配置时 `/api/mcp` 一律返回 503 |
+| `TRANSFER_API_KEYS` | 逗号分隔的 Key 列表，例如 `key_a,key_b`。**不配置也能用**，只是没有 Key 可以发 |
 
 请求时二选一传递：
 
@@ -15,7 +22,14 @@ X-API-Key: <key>
 Authorization: Bearer <key>
 ```
 
-Key 只做等长安全比较，不落库、不写日志；限流桶用它的 SHA-256 指纹前 16 位。
+Key 只做等长安全比较，不落库、不写日志。
+
+三种边界情况都按"不将就"处理：
+
+- **带了错 Key → 401**，绝不静默降级成匿名。否则调用方会以为自己有配额豁免，实际在按 IP 排队，出问题时毫无线索。
+- **服务端没配 Key 却收到 Key → 401**，并说明原因，避免误以为"服务端没开就该放行"。
+- **匿名不能列表与删除**。公开端点若允许遍历或删除，等于把全站文件清单和删除权交给任何人。匿名时这两个工具不会出现在 `tools/list` 里，直接调用同样被拒。
+
 
 ## MCP Server（云端）
 
@@ -41,13 +55,13 @@ MCP 端点就部署在站点自身：`POST /api/mcp`，遵循 MCP Streamable HTT
 
 ### 工具
 
-| 工具 | 参数 | 行为 |
-|---|---|---|
-| `create_upload_link` | `fileName`、`size`（必填）、`contentType`、`maxDownloads`、`passcode` | 校验元数据并签发预签名 `uploadUrl`，15 分钟有效 |
-| `confirm_upload` | `code`、`size` | 确认 Blob 中确实存在该对象，状态转 `ready`，返回 `shareUrl` |
-| `get_transfer` | `code` | 查询剩余次数、到期时间、是否就绪 |
-| `list_transfers` | `page`、`pageSize`、`status`、`q` | 分页浏览，可按状态筛选或按文件名/短码搜索 |
-| `delete_transfer` | `code` | 删除对象与记录，不可恢复 |
+| 工具 | 参数 | 权限 | 行为 |
+|---|---|---|---|
+| `create_upload_link` | `fileName`、`size`（必填）、`contentType`、`maxDownloads`、`passcode` | 匿名可用 | 校验元数据并签发预签名 `uploadUrl`，15 分钟有效 |
+| `confirm_upload` | `code`、`size` | 匿名可用 | 确认 Blob 中确实存在该对象，状态转 `ready`，返回 `shareUrl` |
+| `get_transfer` | `code` | 匿名可用 | 查询剩余次数、到期时间、是否就绪 |
+| `list_transfers` | `page`、`pageSize`、`status`、`q` | **需 Key** | 分页浏览，可按状态筛选或按文件名/短码搜索 |
+| `delete_transfer` | `code` | **需 Key** | 删除对象与记录，不可恢复 |
 
 ### 上传流程
 
@@ -56,6 +70,15 @@ MCP 端点就部署在站点自身：`POST /api/mcp`，遵循 MCP Streamable HTT
 3. `confirm_upload(code, size)` → 返回 `shareUrl`
 
 文件字节从调用方直入 Blob，**从不经过函数**。因此上限是 Blob 单值 25MB，与 Cloud Functions 的 6MB 请求体限制无关。
+
+### 提取码
+
+提取码**由服务端生成，固定 4 位数字**，不接受自定义值：`create_upload_link` 传 `passcode: true` 即可。明文出现在 `init` 响应的 `passcode` 字段，**只此一次**——库里只存 `sha256(pepper + code)`，管理员也看不到，丢了只能重新上传。
+
+为什么不让用户自设：4 位只有 1 万种组合，自设必然集中在 `1234`、`0000`、生日这类弱值，实际熵远低于理论熵；交给服务端随机至少保证取值均匀。
+
+4 位同时也意味着**安全边界不在熵，而在限流**：下载接口按 IP + 短码限 8 次 / 10 分钟，按短码整体限 30 次 / 10 分钟。后者意味着试完 1 万种需要 55 小时，已超过 24 小时有效期。所以它是"配合链接用的门锁"，不是密码。
+
 
 ### 为什么只有签发 URL 一条路
 
@@ -107,15 +130,17 @@ curl -s -X POST "$BASE/api/upload/confirm" \
   "expiresAt": "2026-12-11T14:30:00.000Z",
   "uploadExpiresAt": "2026-12-10T14:45:00.000Z",
   "maxDownloads": 2,
+  "passcode": "4821",
   "shareUrl": "https://xxx.edgeone.site/d/K7mR2xP"
 }
 ```
 
-有效期固定 24 小时：请求里没有 ttl 字段，传了也会被忽略。到期时间一律看 `expiresAt`。
+`passcode` 仅在请求了提取码时非 `null`，且只在这里出现一次。有效期固定 24 小时：请求里没有 ttl 字段，传了也会被忽略。到期时间一律看 `expiresAt`。
 
 **脚本使用须知：**
 
-- 上传限流为 **10 次 / 10 分钟 / IP**，确认时必须与申请时同一出口 IP，否则 403。跨机器、跨网络的自动化请改用 MCP（`confirm` 在 MCP 路径下跳过 IP 校验，因为服务端出口 IP 可能漂移）。
+- 上传限流为 **10 次 / 10 分钟 / IP**（与网页、匿名 MCP 调用共用同一份额度），确认时必须与申请时同一出口 IP，否则 403。跨机器、跨网络的自动化请改用 MCP：持 Key 时既跳过限流，也跳过 IP 校验（服务端出口 IP 可能漂移）。
+- 公开接口**不读 `X-API-Key`**：想绕开限流只能用 MCP，不是在这里加个头就能生效。
 - 必须在 `uploadExpiresAt` 之前完成 PUT，否则地址失效；超过上传窗口 20 分钟仍未确认的记录，会被判定为僵尸并回收。
 - 这些是内部接口，参数与路径可能随版本调整。需要稳定契约时，请依赖 MCP 工具而非这些 URL。
 
@@ -135,6 +160,23 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 | POST | `/api/mcp` | 云端 MCP 端点 |
 
 下载由函数流式代理，耗时取决于客户端带宽：25MB 在 120 秒的执行上限内，需要约 1.7 Mbps 以上。
+
+## 下载计次与退还
+
+扣次在返回字节流**之前**完成（`claim_download` 原子自增），因为并发下"先查再改"必然超发。代价是：字节没送完，用户就白扣一次。
+
+所以下载接口会监听两条中断信号，任一条触发就调 `refund_download` 把那次退回去：
+
+| 信号 | 触发时机 |
+|---|---|
+| 流的 `cancel()` | 客户端放弃读取：关页面、断网、`fetch` 中断、`body.cancel()` |
+| `request.signal` 的 `abort` | 运行时感知到连接断开 |
+
+读到源流 `done` 才记"完成"，此后断开不退。两条通道指向同一个幂等退款，谁先到谁生效，不会重复退。对象丢失（`store.get` 返回空）时也立刻退还——那次下载注定失败。
+
+两个要接受的已知偏差：`x-downloads-remaining` 响应头在扣减时定下，事后退还不会回填，所以它只会少报、不会多报；退还自身失败时也只会少退，不会多退。
+
+这条逻辑依赖 `db/schema.sql` 里的 `refund_download` 函数，升级时记得重跑该脚本。
 
 ## 回收语义
 

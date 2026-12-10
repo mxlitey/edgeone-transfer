@@ -11,6 +11,17 @@ export function randomCode(length = 7) {
   return out;
 }
 
+// 提取码固定 4 位数字，且由服务端生成。
+// 为什么不让用户自定义：4 位只有 1 万种组合，用户会选 1234 / 0000 / 生日，
+// 实际熵远低于理论熵；交给 randomInt 至少保证取值均匀。
+export const PASSCODE_LENGTH = 4;
+
+export function randomPasscode(length = PASSCODE_LENGTH) {
+  let out = "";
+  for (let i = 0; i < length; i += 1) out += String(randomInt(0, 10));
+  return out;
+}
+
 // 提取码不明文落库：sha256(pepper + passcode)
 export function hashCode(passcode, pepper = "") {
   return createHash("sha256").update(`${pepper}:${passcode}`).digest("hex");

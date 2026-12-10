@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { getDb } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
 import { getConfig } from "../../lib/config.js";
-import { hashCode } from "../../lib/security.js";
+import { hashCode, randomPasscode } from "../../lib/security.js";
 import { allocateCode } from "../../lib/code.js";
 import { json, fail, readJson, getIp, methodNotAllowed, originOf } from "../../lib/http.js";
 import { hitRateLimit } from "../../lib/rate.js";
@@ -29,7 +29,12 @@ export async function handle({ request, env, waitUntil }, options = {}) {
       ? body.contentType.trim().slice(0, 200)
       : "application/octet-stream";
   const size = Number(body.size);
-  const rawPasscode = typeof body.passcode === "string" ? body.passcode.trim() : "";
+  // 提取码只接受"要不要"这个开关，具体值由服务端生成 4 位数字。
+  // 统一成固定长度后，校验逻辑只剩一条，也不会出现"自设 32 位、对方输错"的沟通成本。
+  if (body.passcode != null && typeof body.passcode !== "boolean") {
+    return fail("passcode 只接受布尔值：提取码由服务端生成 4 位数字，不接受自定义值");
+  }
+  const needsPasscode = body.passcode === true;
   const maxDownloads = body.maxDownloads == null ? 2 : Number(body.maxDownloads);
 
   if (!fileName || fileName.length > 255) return fail("文件名无效");
@@ -38,14 +43,16 @@ export async function handle({ request, env, waitUntil }, options = {}) {
   if (!Number.isInteger(maxDownloads) || maxDownloads < 1 || maxDownloads > 10) {
     return fail("下载次数需为 1-10 的整数");
   }
-  if (rawPasscode && (rawPasscode.length < 4 || rawPasscode.length > 32)) {
-    return fail("提取码需为 4-32 位");
-  }
 
-  const bucket = options.bucket || `upload:${ip}`;
-  const limitCount = options.limit ?? 10;
+  // 默认桶必须与网页完全一致（upload:<ip>），这样 MCP 匿名调用不会绕开网页配额，
+  // 也不会另起一个桶导致"网页被限了、MCP 还能传"的口径分裂。
   const windowSeconds = options.windowSeconds ?? 600;
-  const limit = await hitRateLimit(db, bucket, limitCount, windowSeconds);
+  let limit = { allowed: true };
+  if (!options.skipRateLimit) {
+    const bucket = options.bucket || `upload:${ip}`;
+    const limitCount = options.limit ?? 10;
+    limit = await hitRateLimit(db, bucket, limitCount, windowSeconds);
+  }
   if (!limit.allowed) {
     return json({ error: "上传过于频繁，请稍后再试" }, 429, {
       "retry-after": String(limit.retryAfter || windowSeconds),
@@ -64,6 +71,10 @@ export async function handle({ request, env, waitUntil }, options = {}) {
   const expiresAt = new Date(Date.now() + cfg.ttlSeconds * 1000).toISOString();
   const uploadExpiresAt = new Date(Date.now() + cfg.uploadUrlTtlSeconds * 1000).toISOString();
 
+  // 明文只在这一次响应里出现：库里只存哈希。
+  // 代价是丢了就找不回来（管理员也看不到），所以前端要强调"创建后立即复制"。
+  const passcode = needsPasscode ? randomPasscode() : "";
+
   const { error } = await db.from("transfers").insert({
     code,
     blob_key: blobKey,
@@ -71,7 +82,7 @@ export async function handle({ request, env, waitUntil }, options = {}) {
     content_type: contentType,
     size_bytes: Math.round(size),
     status: "pending",
-    passcode_hash: rawPasscode ? hashCode(rawPasscode, cfg.tokenSecret) : null,
+    passcode_hash: passcode ? hashCode(passcode, cfg.tokenSecret) : null,
     max_downloads: maxDownloads,
     expires_at: expiresAt,
     uploader_ip: ip,
@@ -94,6 +105,7 @@ export async function handle({ request, env, waitUntil }, options = {}) {
     expiresAt,
     uploadExpiresAt,
     maxDownloads,
+    passcode: passcode || null,
     shareUrl: `${originOf(request, cfg.baseUrl)}/d/${code}`,
   });
 }

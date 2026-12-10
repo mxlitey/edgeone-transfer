@@ -70,6 +70,23 @@ end;
 $$;
 
 -- ============================================================
+-- 退还一次下载配额
+-- 下载是流式代理：客户端在流送完之前断开（弱网、关页面、fetch 中断），
+-- 服务端会调这个函数把刚扣掉的那次退回去，避免"次数没了、文件也没拿到"。
+-- download_count > 0 是下限保护，任何并发都不可能把它减成负数。
+-- ============================================================
+create or replace function public.refund_download(p_code text)
+returns void
+language sql
+security definer
+as $$
+  update public.transfers
+     set download_count = download_count - 1
+   where code = p_code
+     and download_count > 0;
+$$;
+
+-- ============================================================
 -- 管理页统计
 -- ============================================================
 create or replace function public.transfer_stats()
