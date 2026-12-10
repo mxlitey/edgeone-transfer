@@ -2,6 +2,8 @@ import { $, api, formatBytes, toast, copyText, escapeHtml } from "./common.js";
 
 const MAX_BYTES = 25 * 1024 * 1024;
 const TTL_SECONDS = 24 * 3600;
+const MIN_DOWNLOADS = 1;
+const MAX_DOWNLOADS = 10;
 
 const dropZone = $("#drop");
 const fileInput = $("#fileInput");
@@ -74,6 +76,28 @@ function pickFile(file) {
   submitBtn.disabled = false;
 }
 
+// 可下载次数：1 次起步，两端圆形按钮加减，脚本里只认这一个数字
+const stepper = $("#stepper");
+const stepValue = $("#maxDownloads");
+const decBtn = $("#decMax");
+const incBtn = $("#incMax");
+let downloadLimit = MIN_DOWNLOADS;
+
+function setDownloadLimit(next) {
+  downloadLimit = Math.min(MAX_DOWNLOADS, Math.max(MIN_DOWNLOADS, next));
+  stepValue.textContent = String(downloadLimit);
+  decBtn.disabled = downloadLimit <= MIN_DOWNLOADS;
+  incBtn.disabled = downloadLimit >= MAX_DOWNLOADS;
+}
+
+stepper.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-step]");
+  if (!button || button.disabled) return;
+  setDownloadLimit(downloadLimit + Number(button.dataset.step));
+});
+
+setDownloadLimit(MIN_DOWNLOADS);
+
 function setProgress(ratio) {
   progressBar.style.width = `${Math.max(0, Math.min(1, ratio)) * 100}%`;
 }
@@ -140,7 +164,7 @@ submitBtn.addEventListener("click", async () => {
   setProgress(0);
 
   const needPasscode = $("#passcode").checked;
-  const maxDownloads = Number($("#maxDownloads").value);
+  const maxDownloads = downloadLimit;
   const contentType = selectedFile.type || "application/octet-stream";
 
   let code = "";

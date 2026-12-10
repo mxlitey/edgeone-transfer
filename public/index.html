@@ -41,22 +41,14 @@
             <input type="checkbox" id="passcode">
             <span>需要提取码</span>
           </label>
-          <div class="hint">仅显示一次</div>
         </div>
         <div class="field">
-          <label for="maxDownloads">可下载次数</label>
-          <select id="maxDownloads">
-            <option value="1">1 次</option>
-            <option value="2" selected>2 次（默认）</option>
-            <option value="3">3 次</option>
-            <option value="4">4 次</option>
-            <option value="5">5 次</option>
-            <option value="6">6 次</option>
-            <option value="7">7 次</option>
-            <option value="8">8 次</option>
-            <option value="9">9 次</option>
-            <option value="10">10 次（上限）</option>
-          </select>
+          <label>可下载次数</label>
+          <div class="stepper" id="stepper">
+            <button type="button" class="step-btn" data-step="-1" id="decMax" aria-label="减少可下载次数" disabled>−</button>
+            <span class="step-value" id="maxDownloads">1</span>
+            <button type="button" class="step-btn" data-step="1" id="incMax" aria-label="增加可下载次数">+</button>
+          </div>
         </div>
         <div class="field">
           <label>有效期</label>
