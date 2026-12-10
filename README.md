@@ -1,0 +1,162 @@
+# 临时文件中转站
+
+> 基于 EdgeOne Makers 的一次性文件分享服务：上传文件、拿到短链接、到期自动消失。
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-3da639.svg)](./LICENSE)
+[![Platform](https://img.shields.io/badge/platform-EdgeOne%20Makers-0052D9.svg)](https://edgeone.ai/products/makers)
+[![Node](https://img.shields.io/badge/node-%E2%89%A518-339933.svg)](https://nodejs.org)
+[![Files](https://img.shields.io/badge/file%20size-%E2%89%A4%2025MB-orange.svg)](#限制)
+
+很多场景只需要传一个文件给对方：一份合同、一段日志、一个安装包。用网盘太重，用即时通讯会被压缩、会过期、还留在聊天记录里。这个项目只做一件事——给文件一个 24 小时内有效、限制下载次数、可加提取码的短链接。
+
+没有账号体系，没有文件管理空间，也没有"永久保存"。**到期即删除**是设计前提，不是可选配置。
+
+## 特性
+
+- **单文件 25MB 上限** — 前端选中即校验，后端独立复核
+- **下载次数 1–10 次**（默认 2）— 由 PostgreSQL 原子扣减，并发下不会超发
+- **提取码可选** — 4–32 位，SHA-256 + pepper 存储，不落明文，不进入 URL
+- **有效期固定 24 小时** — 到期后链接自动失效，存储由定时任务回收
+- **内置限流** — 网页上传 10 次/10 分钟/IP，API 上传 60 次/10 分钟/Key
+- **管理后台** — 查看全部文件、调整次数上限、延期一天、停用/启用、删除
+- **HTTP API 与云端 MCP** — 脚本与 AI 客户端可直接上传、查询、删除，MCP 端点就在站点上，无需本地进程
+
+## 快速开始
+
+```bash
+git clone https://github.com/mxlitey/edgeone-transfer.git
+cd edgeone-transfer
+npm install
+npx edgeone makers dev
+```
+
+本地起服务后访问 `http://localhost:8088`（端口以 CLI 输出为准）。首次运行需要先配置数据库与环境变量，见 [部署](#部署)。
+
+## 工作原理
+
+| 组件 | 职责 | 关键点 |
+|---|---|---|
+| **Blob** | 文件本体 | 预签名 URL 直传，文件字节从不经过函数 |
+| **PostgreSQL** | 元数据、限流计数、回收索引 | `claim_download()` 单语句完成校验与自增 |
+| **Cloud Functions** | 签发、校验、流式代理下载 | Blob 无公开下载地址，下载必须经函数 |
+| **Schedules** | 兜底回收 | 每日 02:00 清理过期、僵尸上传与孤儿对象 |
+
+上传分两步：先写入 `pending` 记录并签发上传地址，客户端直传成功后调用 `confirm`，确认 Blob 中确实存在该对象才转为 `ready`。**文件字节始终在浏览器与 Blob 之间流动**，函数只处理几十字节的元数据——这样 25MB 的上限与 Cloud Functions 6MB 请求体限制互不相干。
+
+## 部署
+
+### 前置条件
+
+- 一个 [EdgeOne Makers](https://edgeone.ai/products/makers) 项目（免费版即可）
+- PostgreSQL 数据库（Beta 阶段需在控制台申请开通）
+
+### 1. 初始化数据库
+
+1. 控制台 → 存储 → PostgreSQL → 创建数据库。
+2. 进入数据库 → **SQL 编辑器**，执行 [`db/schema.sql`](./db/schema.sql)。
+3. 数据库详情 → **项目绑定** → 选择本项目，确认变量前缀为 `MY_PG`。
+4. **重新部署**，否则环境变量不生效。
+
+绑定后会注入 `MY_PG_URL` 与 `MY_PG_SECRET_KEY`，无需手动填写。
+
+### 2. 配置环境变量
+
+在项目设置 → 环境变量中添加：
+
+| 变量 | 必填 | 说明 |
+|---|---|---|
+| `ADMIN_PASSWORD` | 是 | 管理后台密码，同时作为提取码哈希的 pepper |
+| `ADMIN_TOKEN_SECRET` | 否 | 管理令牌签名密钥，缺省沿用 `ADMIN_PASSWORD` |
+| `TRANSFER_API_KEYS` | 否 | 逗号分隔的 API Key；未配置时 v1 接口返回 503 |
+| `BLOB_STORE_NAME` | 否 | Blob 命名空间，默认 `transfers`，首次调用自动创建 |
+| `APP_BASE_URL` | 否 | 分享链接前缀；缺省取请求 origin |
+| `CRON_SECRET` | 否 | 配置后定时清理接口需带 `x-cron-secret` 头 |
+
+### 3. 发布
+
+```bash
+npx edgeone makers deploy
+```
+
+### 4. 验证
+
+访问 `/` 上传一个几 MB 的文件，拿到 `/d/<code>` 链接；打开链接下载；用 `/admin` 与 `ADMIN_PASSWORD` 登录后台。
+
+## API 与 MCP
+
+`POST /api/v1/uploads` 申请上传地址，客户端直传后 `POST /api/v1/uploads/confirm` 确认；查询、列表、删除见 [`API.md`](./API.md)，其中包含 `curl` 示例与 MCP 客户端配置。
+
+MCP 端点为 `POST /api/mcp`，提供 5 个工具：
+
+| 工具 | 作用 |
+|---|---|
+| `create_upload_link` | 签发预签名上传地址（15 分钟有效） |
+| `confirm_upload` | 确认对象已落地，转为可下载 |
+| `get_transfer` | 查询单个分享的状态与剩余次数 |
+| `list_transfers` | 分页浏览、按状态筛选、按文件名搜索 |
+| `delete_transfer` | 删除记录与对象 |
+
+因为文件字节不经过函数，调用方需要具备发 HTTP PUT 的能力（脚本、带终端的 AI 客户端均可）。**只会调用工具、无法执行 HTTP 的客户端不能上传文件**，这是能力边界：把文件内容塞进工具参数会撞上 6MB 请求体限制，且数 MB 的 base64 要变成模型的输出 token，实际可用性远低于理论值。
+
+## 项目结构
+
+```
+.
+├── edgeone.json                    # 函数时长、路由重写、定时清理
+├── db/schema.sql                   # 建表 + claim_download + 统计视图
+├── cloud-functions/
+│   ├── lib/                        # 公共模块（非路由）
+│   │   ├── config.js               # 常量：25MB / 24h / 上传窗口
+│   │   ├── db.js  blob.js  http.js
+│   │   ├── security.js  rate.js  auth.js
+│   │   ├── gc.js                   # 对象优先删除、僵尸回收、孤儿对账
+│   │   ├── code.js                 # 短码分配
+│   │   ├── mcp-tools.js            # MCP 工具定义与实现
+│   │   └── transfer-query.js       # 后台与 API 共用的查询层
+│   └── api/
+│       ├── upload/{init,confirm,abort}.js
+│       ├── file/[code].js          # 元信息查询
+│       ├── download/[code].js      # 校验 + 原子扣次 + 流式下载
+│       ├── admin/{login,files}.js  # 后台登录与文件管理
+│       ├── v1/…                    # HTTP API
+│       ├── mcp.js                  # 云端 MCP 端点（Streamable HTTP）
+│       └── cron/cleanup.js         # 全量回收 + 孤儿对账
+└── public/
+    ├── index.html                  # 上传页
+    ├── d.html                      # 下载页（/d/:code 重写到此）
+    ├── admin.html                  # 管理后台
+    └── assets/                     # 样式与页面脚本
+```
+
+## 设计要点
+
+| 决策 | 原因 |
+|---|---|
+| 上传分两阶段 | 先写 `ready` 再传文件，一旦上传中断就会留下打不开的死链；先 `pending`、确认对象存在后再转正可以避免 |
+| 次数扣减写进 SQL 函数 | "先查再改"在并发下会超发，`claim_download()` 把判断与自增压进同一条 `UPDATE`，由行锁保证原子性 |
+| 删除顺序：对象优先 | 记录是对象的唯一索引。索引先消失，对象就再也查不到，只能永久占用容量 |
+| 下载走函数代理 | Blob 没有公开下载地址，而代理允许在流出瞬间完成过期、提取码、次数三重校验 |
+| 有效期固定 24 小时 | 少一个可配置项就少一类配置漂移，不必解释"为什么设了 7 天却三天失效" |
+
+回收依赖四条通道：`abort` 接口（前端取消或上传失败即时回收）、惰性清理（访问超时链接时顺手回收）、搭车清理（每次新上传并行清 3 条）、每日 cron 全量对账。前三条保证及时性，cron 用 `store.list()` 与数据库比对，负责清理失去索引的历史孤儿对象。
+
+## 限制
+
+- **单文件 25MB**：免费版 Blob 单值上限。升级专业版（512MB）需同步修改 `cloud-functions/lib/config.js` 的 `MAX_FILE_BYTES` 与 `public/assets/upload.js` 的 `MAX_BYTES`。
+- **免费版 Blob 总容量 1GB**，超出后上传失败。
+- **下载消耗函数数据传输额度**（免费版 5GB/月）。传 200MB 级文件时先到瓶颈的是 `maxDuration` 与流量，而不是存储上限。
+- **定时清理精度受平台限制**，因此只作为兜底；过期链接的失效由下载时的 `expires_at` 校验保证。
+- 若部署后静态页 404，在 `edgeone.json` 中补充 `"outputDirectory": "./public"`。
+
+## 开发
+
+```bash
+npm run dev      # 本地调试
+npm run deploy   # 发布
+```
+
+依赖仅在部署时安装，运行时使用 EdgeOne 内置的 `@edgeone/makers-pg` 与 `@edgeone/pages-blob`。Node.js ≥ 18（代码依赖全局 `Request` / `Headers`）。
+
+## License
+
+[MIT](./LICENSE)

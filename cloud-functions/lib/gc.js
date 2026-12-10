@@ -1,0 +1,150 @@
+import { getBlobStore } from "./blob.js";
+
+// 每轮处理的条数，避免单次函数执行被大批量删除拖过 maxDuration
+const BATCH = 300;
+const KEY_PAGE = 1000;
+const MAX_PAGES = 50;
+
+/**
+ * 删除一条中转记录及其对象。
+ *
+ * 顺序是"对象优先、记录兜底"：只有 store.delete 成功，才允许删记录。
+ * 反过来（先删记录、忽略对象删除失败）会制造无索引的孤儿对象——
+ * 而所有清理逻辑都是按记录扫描的，这类对象再也没有被发现的机会。
+ */
+export async function removeTransfer(db, store, row) {
+  if (row?.blob_key) {
+    try {
+      // SDK 语义：key 不存在时不报错，因此这里抛错基本只有网络/权限问题
+      await store.delete(row.blob_key);
+    } catch (error) {
+      return { removed: false, reason: error?.message || "对象删除失败" };
+    }
+  }
+
+  const { error } = await db.from("transfers").delete().eq("id", row.id);
+  if (error) return { removed: false, reason: error.message };
+  return { removed: true };
+}
+
+/** 清理已过期（expires_at 已过）的记录 */
+export async function sweepExpired(db, store, limit = BATCH) {
+  const { data } = await db
+    .from("transfers")
+    .select("id, blob_key")
+    .lte("expires_at", new Date().toISOString())
+    .neq("status", "deleted")
+    .limit(limit);
+
+  return dropAll(db, store, data || []);
+}
+
+/**
+ * 清理"上传了但没确认"的僵尸记录。
+ * 阈值取上传窗口（默认 20 分钟）而非小时级：预签名 URL 早已失效，
+ * 这类记录对应的对象即使存在也不可能再被任何人下载。
+ */
+export async function sweepPending(db, store, pendingTtlSeconds, limit = BATCH) {
+  const before = new Date(Date.now() - pendingTtlSeconds * 1000).toISOString();
+  const { data } = await db
+    .from("transfers")
+    .select("id, blob_key")
+    .eq("status", "pending")
+    .lt("created_at", before)
+    .limit(limit);
+
+  return dropAll(db, store, data || []);
+}
+
+async function dropAll(db, store, rows) {
+  let removed = 0;
+  const failed = [];
+  for (const row of rows) {
+    const result = await removeTransfer(db, store, row);
+    if (result.removed) removed += 1;
+    else failed.push({ id: row.id, reason: result.reason });
+  }
+  return { scanned: rows.length, removed, failed };
+}
+
+async function collectActiveKeys(db) {
+  const keys = new Set();
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const from = page * KEY_PAGE;
+    const { data, error } = await db
+      .from("transfers")
+      .select("blob_key")
+      .range(from, from + KEY_PAGE - 1);
+    if (error) throw new Error(`读取索引失败：${error.message}`);
+    const rows = data || [];
+    for (const row of rows) {
+      if (row.blob_key) keys.add(row.blob_key);
+    }
+    if (rows.length < KEY_PAGE) break;
+  }
+  return keys;
+}
+
+/**
+ * 孤儿对账：直接遍历对象存储，删掉那些在数据库中找不到任何引用的对象。
+ *
+ * 这是唯一能把"历史遗留孤儿"清掉的路径——按记录扫描永远看不见它们。
+ * store.list() 支持 prefix + 手动分页，所以不需要把整个命名空间读进内存。
+ */
+export async function sweepOrphans(db, store, { prefix = "files/", maxPages = 20 } = {}) {
+  let active;
+  try {
+    active = await collectActiveKeys(db);
+  } catch (error) {
+    // 索引读不出来时绝不能删任何对象：空集合会被当成"全部是孤儿"
+    return { skipped: true, reason: error.message, deleted: 0 };
+  }
+  if (active.size === 0) {
+    return { skipped: true, reason: "索引为空，跳过对账以防误删", deleted: 0 };
+  }
+
+  let deleted = 0;
+  let cursor;
+  let scanned = 0;
+  const failed = [];
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const result = await store.list({ prefix, paginate: false, cursor });
+    const blobs = result?.blobs || [];
+    scanned += blobs.length;
+
+    for (const blob of blobs) {
+      if (active.has(blob.key)) continue;
+      try {
+        await store.delete(blob.key);
+        deleted += 1;
+      } catch (error) {
+        failed.push({ key: blob.key, reason: error?.message || "删除失败" });
+      }
+    }
+
+    cursor = result?.cursor;
+    if (!cursor || blobs.length === 0) break;
+  }
+
+  return { skipped: false, scanned, deleted, failed, activeKeys: active.size };
+}
+
+/** 一次性把三类回收跑完，供 cron 调用 */
+export async function runFullSweep(db, store, pendingTtlSeconds) {
+  const expired = await sweepExpired(db, store);
+  const pending = await sweepPending(db, store, pendingTtlSeconds);
+  const orphans = await sweepOrphans(db, store);
+
+  return {
+    expired,
+    pending,
+    orphans,
+    removed: expired.removed + pending.removed,
+    freedObjects: expired.removed + pending.removed + (orphans.deleted || 0),
+  };
+}
+
+export function makeStore(env) {
+  return getBlobStore(env);
+}

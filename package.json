@@ -1,0 +1,19 @@
+{
+  "name": "edgeone-transfer",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "基于 EdgeOne Makers 的临时文件中转站（Blob + PostgreSQL）",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mxlitey/edgeone-transfer.git"
+  },
+  "scripts": {
+    "dev": "edgeone makers dev",
+    "deploy": "edgeone makers deploy"
+  },
+  "dependencies": {
+    "@edgeone/makers-pg": "latest",
+    "@edgeone/pages-blob": "latest"
+  }
+}

@@ -1,0 +1,199 @@
+import { getDb } from "./db.js";
+import { getBlobStore } from "./blob.js";
+import { findTransfer, listTransfers, toPublicRow } from "./transfer-query.js";
+import { removeTransfer } from "./gc.js";
+// 复用网页上传那套校验与签发逻辑：MCP 不该有第二套"文件多大算超限"的判断
+import { handle as createUploadIntent } from "../api/upload/init.js";
+import { handle as confirmUploadIntent } from "../api/upload/confirm.js";
+
+// 传文件只有一条路：签发 URL + 本地直传。
+// 曾经保留过"内容直接塞进工具参数"的兜底，但那条路注定受 Cloud Functions
+// 6MB 请求体天花板约束——把上限写小会挡住能传的内容，写大会必然 413，
+// 而且大段 base64 要变成模型的输出 token，本来就不可靠。既然两条路都不划算，
+// 就只留一条：字节永远不经过函数。
+
+export const TOOLS = [
+  {
+    name: "create_upload_link",
+    description:
+      "签发一个预签名上传地址（15 分钟内有效），适用于调用方自己能发 HTTP PUT 的场景——大文件请优先用这条。流程：调用本工具拿 uploadUrl → 用 PUT 上传文件字节（Content-Type 必须与返回的 contentType 一致）→ 调 confirm_upload 完成。单文件上限 25MB。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        fileName: { type: "string", description: "下载时显示的文件名，建议带扩展名" },
+        size: { type: "integer", minimum: 1, description: "文件字节数，用于服务端预校验" },
+        contentType: {
+          type: "string",
+          description: "MIME 类型；必须与后续 PUT 的 Content-Type 完全一致，否则 403",
+        },
+        maxDownloads: {
+          type: "integer",
+          minimum: 1,
+          maximum: 10,
+          description: "可下载次数上限，默认 2，最多 10",
+        },
+        passcode: { type: "string", description: "可选，4-32 位提取码；设置后下载需输入" },
+      },
+      required: ["fileName", "size"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+  },
+  {
+    name: "confirm_upload",
+    description:
+      "PUT 上传完成后调用：确认 Blob 里确实存在该对象，状态转为可下载并返回分享链接。若超过 15 分钟上传窗口则会失败，需要重新签发。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        code: { type: "string", description: "create_upload_link 返回的短码" },
+        size: { type: "integer", minimum: 1, description: "实际上传的字节数" },
+      },
+      required: ["code", "size"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: "get_transfer",
+    description: "查询某个短码对应文件的状态：剩余下载次数、是否过期、是否就绪。",
+    inputSchema: {
+      type: "object",
+      properties: { code: { type: "string", description: "分享短码" } },
+      required: ["code"],
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "list_transfers",
+    description: "分页列出全部分享，可按状态筛选或按文件名/短码搜索。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        page: { type: "integer", minimum: 1, description: "页码，默认 1" },
+        pageSize: { type: "integer", minimum: 1, maximum: 50, description: "每页条数，默认 20" },
+        status: {
+          type: "string",
+          enum: ["pending", "ready", "disabled", "deleted"],
+          description: "按状态筛选，留空为全部",
+        },
+        q: { type: "string", description: "按文件名模糊搜索，或精确匹配短码" },
+      },
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "delete_transfer",
+    description: "删除一个分享的记录与对象本体，操作不可恢复。",
+    inputSchema: {
+      type: "object",
+      properties: { code: { type: "string", description: "分享短码" } },
+      required: ["code"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+  },
+];
+
+export async function callTool(name, args = {}, ctx = {}) {
+  if (name === "create_upload_link") return createUploadLink(args, ctx);
+  if (name === "confirm_upload") return confirmUploadTool(args, ctx);
+  if (name === "get_transfer") return getTransfer(args, ctx);
+  if (name === "list_transfers") return listTransfersTool(args, ctx);
+  if (name === "delete_transfer") return deleteTransfer(args, ctx);
+  const error = new Error(`未知工具：${name}`);
+  error.unknownTool = true;
+  throw error;
+}
+
+/**
+ * 把工具参数包成一个合成的 Request，转交给网页上传的 handle()。
+ *
+ * 看起来绕，但这比复制一份校验逻辑可靠得多：25MB 判定、次数范围、提取码长度、
+ * 限流窗口、短码分配、僵尸回收，全部只有一处实现。两条入口一旦各自演化，
+ * "MCP 能传 30MB 而网页不能"这类口径分裂是迟早的事。
+ */
+function synthesizeRequest(original, body) {
+  const headers = new Headers(original.headers);
+  headers.set("content-type", "application/json");
+  return new Request(original.url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+}
+
+async function createUploadLink(args, ctx) {
+  const { env, request, fingerprint } = ctx;
+  const fileName = String(args.fileName || "").trim();
+  if (!fileName) throw new Error("缺少 fileName");
+
+  const size = Number(args.size);
+  if (!Number.isFinite(size) || size <= 0) throw new Error("size 必须为文件字节数（正整数）");
+
+  const synthetic = synthesizeRequest(request, {
+    fileName,
+    contentType: args.contentType || "application/octet-stream",
+    size,
+    passcode: typeof args.passcode === "string" ? args.passcode : "",
+    maxDownloads: args.maxDownloads ?? 2,
+  });
+
+  const response = await createUploadIntent({ request: synthetic, env }, {
+    bucket: `mcp:${fingerprint || "anon"}`,
+    limit: 60,
+    windowSeconds: 600,
+  });
+
+  const data = await response.json();
+  if (!response.ok) throw new Error(data?.error || `签发失败（HTTP ${response.status}）`);
+
+  return {
+    ...data,
+    instructions:
+      "用 PUT 把文件字节上传到 uploadUrl（Content-Type 必须与上面 contentType 完全一致，否则 403）；上传成功后调用 confirm_upload，传入 code 与 size。uploadExpiresAt 之后地址失效，需重新签发。",
+  };
+}
+
+async function confirmUploadTool(args, ctx) {
+  const { env, request } = ctx;
+  const code = String(args.code || "").trim();
+  if (!code) throw new Error("缺少 code");
+
+  const size = Number(args.size);
+  if (!Number.isFinite(size) || size <= 0) throw new Error("size 必须为文件字节数（正整数）");
+
+  const synthetic = synthesizeRequest(request, { code, size });
+  // API Key 已鉴权，来源 IP 不再作为确认条件（服务端出口 IP 可能漂移）
+  const response = await confirmUploadIntent({ request: synthetic, env }, { skipIpCheck: true });
+
+  const data = await response.json();
+  if (!response.ok) throw new Error(data?.error || `确认失败（HTTP ${response.status}）`);
+  return data;
+}
+
+async function getTransfer(args, { env }) {
+  const code = String(args.code || "").trim();
+  if (!code) throw new Error("缺少 code");
+  const row = await findTransfer(getDb(env), code);
+  if (!row) throw new Error(`找不到短码 ${code}`);
+  return toPublicRow(row);
+}
+
+async function listTransfersTool(args, { env }) {
+  const page = Math.max(1, Number(args.page) || 1);
+  const pageSize = Math.min(50, Math.max(1, Number(args.pageSize) || 20));
+  const status = typeof args.status === "string" ? args.status : "";
+  const q = typeof args.q === "string" ? args.q : "";
+  return listTransfers(getDb(env), { page, pageSize, status, q });
+}
+
+async function deleteTransfer(args, { env }) {
+  const code = String(args.code || "").trim();
+  if (!code) throw new Error("缺少 code");
+
+  const db = getDb(env);
+  const row = await findTransfer(db, code);
+  if (!row) throw new Error(`找不到短码 ${code}`);
+
+  const result = await removeTransfer(db, getBlobStore(env), row);
+  if (!result.removed) throw new Error(`删除失败：${result.reason}`);
+  return { ok: true, code };
+}

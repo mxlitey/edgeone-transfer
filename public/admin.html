@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>管理后台 · 临时中转</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">T</span>临时中转</a>
+    <nav class="nav">
+      <a href="/">传文件</a>
+      <a href="/admin">管理</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap-wide">
+  <section id="loginView" style="padding-top:70px">
+    <div class="card login-card" style="margin:0 auto">
+      <h1>管理后台</h1>
+      <p class="sub">输入管理密码，查看和管理所有已上传文件。</p>
+      <div class="field">
+        <label for="password">管理密码</label>
+        <input id="password" type="password" autocomplete="current-password" placeholder="ADMIN_PASSWORD">
+      </div>
+      <button class="btn btn-block" id="loginBtn">登录</button>
+    </div>
+  </section>
+
+  <section id="adminView" hidden style="padding:28px 0">
+    <div class="stats">
+      <div class="card stat"><div class="stat-label">文件总数</div><div class="stat-value" id="statTotal">—</div></div>
+      <div class="card stat"><div class="stat-label">当前可下载</div><div class="stat-value" id="statReady">—</div></div>
+      <div class="card stat"><div class="stat-label">占用空间</div><div class="stat-value" id="statBytes">—</div></div>
+      <div class="card stat"><div class="stat-label">已过期</div><div class="stat-value" id="statExpired">—</div></div>
+    </div>
+
+    <div class="card">
+      <div class="toolbar">
+        <input id="search" placeholder="搜索文件名或短码…">
+        <select id="statusFilter">
+          <option value="">全部状态</option>
+          <option value="ready">可用</option>
+          <option value="pending">上传中</option>
+          <option value="disabled">已停用</option>
+        </select>
+        <button class="btn btn-ghost btn-sm" id="refresh" style="height:38px">刷新</button>
+        <button class="btn btn-ghost btn-sm" id="logout" style="height:38px">退出</button>
+      </div>
+
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>文件</th>
+              <th>大小</th>
+              <th>下载</th>
+              <th>次数上限</th>
+              <th>过期时间</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+
+      <div class="pager">
+        <span id="pagerInfo">—</span>
+        <div class="pager-btns">
+          <button class="btn btn-ghost btn-sm" id="prev">上一页</button>
+          <button class="btn btn-ghost btn-sm" id="next">下一页</button>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script type="module" src="/assets/admin.js"></script>
+</body>
+</html>

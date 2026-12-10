@@ -1,0 +1,21 @@
+{
+  "cloudFunctions": {
+    "nodejs": {
+      "maxDuration": 60
+    }
+  },
+  "rewrites": [
+    { "source": "/d/:code", "destination": "/d.html" },
+    { "source": "/admin", "destination": "/admin.html" },
+    { "source": "/admin/", "destination": "/admin.html" }
+  ],
+  "schedules": [
+    {
+      "name": "cleanup-expired",
+      "cron": "0 2 * * *",
+      "path": "/api/cron/cleanup",
+      "method": "POST",
+      "timezone": "Asia/Shanghai"
+    }
+  ]
+}

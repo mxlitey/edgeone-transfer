@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>临时文件中转</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">T</span>临时中转</a>
+    <nav class="nav">
+      <a href="/admin">管理</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <h1>传个文件，给个链接</h1>
+    <p>文件存入 EdgeOne Blob，链接 24 小时后自动失效并清理；单个文件不超过 25MB。</p>
+  </section>
+
+  <div class="card" id="panel">
+    <div style="padding:24px">
+      <div class="drop" id="drop">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M20 16v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2"/>
+        </svg>
+        <div class="drop-title">拖拽文件到这里，或点击选择</div>
+        <div class="drop-sub">支持任意类型，单文件 ≤ 25MB</div>
+        <input type="file" id="fileInput" hidden>
+      </div>
+
+      <div id="filePreview"></div>
+
+      <div class="options">
+        <div class="field">
+          <label for="passcode">提取码（可选）</label>
+          <input id="passcode" type="text" maxlength="32" autocomplete="off" placeholder="留空则凭链接直接下载">
+          <div class="hint">4-32 位，设置后下载需输入</div>
+        </div>
+        <div class="field">
+          <label for="maxDownloads">可下载次数</label>
+          <select id="maxDownloads">
+            <option value="1">1 次</option>
+            <option value="2" selected>2 次（默认）</option>
+            <option value="3">3 次</option>
+            <option value="4">4 次</option>
+            <option value="5">5 次</option>
+            <option value="6">6 次</option>
+            <option value="7">7 次</option>
+            <option value="8">8 次</option>
+            <option value="9">9 次</option>
+            <option value="10">10 次（上限）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>有效期</label>
+          <div class="static-value">固定 24 小时</div>
+          <div class="hint">到期自动清理，不可调整</div>
+        </div>
+      </div>
+
+      <div class="progress" id="progress" hidden><i></i></div>
+
+      <button class="btn btn-block" id="submit" disabled>开始上传</button>
+      <p class="hint" style="text-align:center">上传的文件由你自行负责，请勿用于违规内容分发。</p>
+    </div>
+  </div>
+
+  <div class="card" id="result" hidden>
+    <div class="result">
+      <div class="result-icon">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg>
+      </div>
+      <h2>上传完成</h2>
+      <p class="sub">把下面的链接发给对方即可下载</p>
+
+      <div class="copy-box">
+        <input id="shareUrl" type="text" readonly>
+        <button class="btn btn-sm" id="copyUrl" style="height:42px">复制</button>
+      </div>
+
+      <div id="passcodeBox" class="copy-box" hidden>
+        <input id="sharePasscode" type="text" readonly>
+        <button class="btn btn-sm" id="copyPasscode" style="height:42px">复制</button>
+      </div>
+
+      <div class="result-meta" id="resultMeta"></div>
+
+      <button class="btn btn-ghost btn-block" id="again">再传一个</button>
+    </div>
+  </div>
+</main>
+
+<footer class="footer">EdgeOne Makers · Blob + PostgreSQL</footer>
+
+<script type="module" src="/assets/upload.js"></script>
+</body>
+</html>
