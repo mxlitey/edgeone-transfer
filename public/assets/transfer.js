@@ -1,4 +1,4 @@
-import { $, api, formatBytes, formatDate, relativeTime, toast, escapeHtml, filenameFromDisposition } from "./common.js";
+import { $, api, formatBytes, relativeTime, toast, escapeHtml, filenameFromDisposition } from "./common.js";
 
 const app = $("#app");
 
@@ -18,7 +18,7 @@ function fileIcon() {
   </svg>`;
 }
 
-function renderError(message, hint = "") {
+function renderError(message) {
   app.innerHTML = `
     <div class="dl-head">
       <div class="dl-ic" style="background:var(--danger-soft);color:var(--danger)">
@@ -29,19 +29,11 @@ function renderError(message, hint = "") {
       <h2 class="dl-name">无法下载</h2>
     </div>
     <div class="alert alert-error">${escapeHtml(message)}</div>
-    ${hint ? `<p class="hint" style="text-align:center;margin-top:14px">${escapeHtml(hint)}</p>` : ""}
     <a class="btn btn-ghost btn-block" href="/">返回上传页</a>`;
 }
 
 function render(info) {
   const remaining = info.remainingDownloads;
-  const badge = info.downloadable
-    ? `<span class="badge badge-green">可下载</span>`
-    : info.expired
-      ? `<span class="badge badge-red">已过期</span>`
-      : remaining <= 0
-        ? `<span class="badge badge-red">次数已用完</span>`
-        : `<span class="badge badge-gray">${escapeHtml(info.status)}</span>`;
 
   app.innerHTML = `
     <div class="dl-head">
@@ -64,13 +56,9 @@ function render(info) {
 
     <div id="msg"></div>
 
-    ${badge ? `<div style="text-align:center;margin-top:14px">${badge}</div>` : ""}
-
     <button class="btn btn-block" id="dlBtn" ${info.downloadable ? "" : "disabled"}>
       ${info.expired ? "链接已过期" : remaining <= 0 ? "下载次数已用完" : info.status !== "ready" ? "文件准备中" : "下载文件"}
-    </button>
-
-    <p class="hint" style="text-align:center">到期时间：${formatDate(info.expiresAt)}</p>`;
+    </button>`;
 
   if (info.downloadable) {
     $("#dlBtn").addEventListener("click", () => startDownload(info));
@@ -159,7 +147,7 @@ async function startDownload(info) {
 
 async function main() {
   if (!code) {
-    renderError("链接缺少文件标识", "请确认链接是否完整。");
+    renderError("链接缺少文件标识");
     return;
   }
 
@@ -167,7 +155,7 @@ async function main() {
     const info = await api(`/api/file/${encodeURIComponent(code)}`);
     render(info);
   } catch (error) {
-    renderError(error.message, "文件可能已被删除、停用或链接已过期。");
+    renderError(error.message);
   }
 }
 

@@ -30,8 +30,7 @@ h1,h2,h3,p{margin:0}
 .card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow)}
 
 .hero{padding:52px 0 30px;text-align:center}
-.hero h1{font-size:29px;letter-spacing:-.02em;font-weight:650;margin-bottom:10px}
-.hero p{color:var(--muted);font-size:14.5px}
+.hero h1{font-size:29px;letter-spacing:-.02em;font-weight:650;margin-bottom:0}
 
 .drop{border:1.5px dashed var(--border-strong);border-radius:12px;padding:42px 24px;text-align:center;transition:.15s;cursor:pointer;background:#fcfcfd}
 .drop:hover,.drop.over{border-color:var(--accent);background:var(--accent-soft)}
@@ -120,8 +119,7 @@ tbody tr:hover{background:#fcfcfd}
 .pager-btns{display:flex;gap:8px}
 
 .login-card{width:100%;max-width:380px;padding:32px 28px}
-.login-card h1{font-size:20px;font-weight:600;margin-bottom:4px}
-.login-card .sub{color:var(--muted);font-size:13.5px;margin-bottom:22px}
+.login-card h1{font-size:20px;font-weight:600;margin-bottom:22px}
 
 .toast-host{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:100;display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none}
 .toast{background:var(--text);color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.18);animation:toastIn .2s ease-out}
@@ -130,7 +128,6 @@ tbody tr:hover{background:#fcfcfd}
 @keyframes toastIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 
 .empty{text-align:center;padding:48px 20px;color:var(--faint);font-size:13.5px}
-.footer{text-align:center;padding:24px 20px 40px;color:var(--faint);font-size:12px}
 .mono{font-family:var(--mono)}
 
 @media(max-width:640px){

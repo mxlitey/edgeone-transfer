@@ -19,7 +19,6 @@
 <main class="wrap">
   <section class="hero">
     <h1>传个文件，给个链接</h1>
-    <p>文件存入 EdgeOne Blob，链接 24 小时后自动失效并清理；单个文件不超过 25MB。</p>
   </section>
 
   <div class="card" id="panel">
@@ -29,7 +28,7 @@
           <path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M20 16v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2"/>
         </svg>
         <div class="drop-title">拖拽文件到这里，或点击选择</div>
-        <div class="drop-sub">支持任意类型，单文件 ≤ 25MB</div>
+        <div class="drop-sub">单文件 ≤ 25MB</div>
         <input type="file" id="fileInput" hidden>
       </div>
 
@@ -42,7 +41,7 @@
             <input type="checkbox" id="passcode">
             <span>需要提取码</span>
           </label>
-          <div class="hint">4 位字母数字，仅显示一次</div>
+          <div class="hint">仅显示一次</div>
         </div>
         <div class="field">
           <label for="maxDownloads">可下载次数</label>
@@ -62,14 +61,12 @@
         <div class="field">
           <label>有效期</label>
           <div class="static-value">固定 24 小时</div>
-          <div class="hint">到期自动清理，不可调整</div>
         </div>
       </div>
 
       <div class="progress" id="progress" hidden><i></i></div>
 
       <button class="btn btn-block" id="submit" disabled>开始上传</button>
-      <p class="hint" style="text-align:center">上传的文件由你自行负责，请勿用于违规内容分发。</p>
     </div>
   </div>
 
@@ -79,7 +76,7 @@
         <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg>
       </div>
       <h2>上传完成</h2>
-      <p class="sub">把下面的链接发给对方即可下载</p>
+      <p class="sub">发给对方即可下载</p>
 
       <div class="copy-box">
         <input id="shareUrl" type="text" readonly>
@@ -97,8 +94,6 @@
     </div>
   </div>
 </main>
-
-<footer class="footer">EdgeOne Makers · Blob + PostgreSQL</footer>
 
 <script type="module" src="/assets/upload.js"></script>
 </body>
