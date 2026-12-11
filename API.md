@@ -196,6 +196,24 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 
 这条逻辑依赖 `db/schema.sql` 里的 `refund_download` 与 `request_download` 函数，升级时记得**先重跑该脚本、再发代码**。
 
+## 往返次数
+
+所有读写都收敛到 `db/schema.sql` 里的库函数，接口侧只发一次 PostgREST 请求（除两处必须夹 Blob 操作的地方）：
+
+| 接口 | 往返 | 库函数 |
+|---|---|---|
+| `POST /api/upload/init` | 1 | `begin_upload()`：限流 + 指纹去重 + 登记文件 + 建记录 |
+| `POST /api/upload/confirm` | 2 | `confirm_upload()`：读记录取 `blob_key`（库看不见对象存储，必需）→ 转正 |
+| `POST /api/download/:code` | 1 | `request_download()` |
+| `GET /api/file/:code` | 1 | 单条 `select` |
+| `GET /api/admin/files` | 1 | `admin_transfers_page()`：当页 + 总数 + 统计 |
+| `PATCH /api/admin/files/:id` | 1 | `patch_transfer()`：改字段 + 推文件保留期 |
+| `DELETE /api/admin/files/:id` | 3 | 读记录 → `transfer_shared()` → 删对象 → `drop_transfer()` |
+| `POST /api/upload/abort` | 3 | 同上 |
+| `POST /api/admin/login` | 1 | `hit_rate_limit()` |
+
+函数缺失（`PGRST202`）一律返回 **503**，不做降级：那只有一个原因——`schema.sql` 没重跑。
+
 ## 回收语义
 
 所有删除路径遵循同一条不变式：**对象删成功，才允许删记录**。

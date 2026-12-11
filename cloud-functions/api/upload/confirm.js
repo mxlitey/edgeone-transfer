@@ -1,9 +1,8 @@
-import { getDb } from "../../lib/db.js";
+import { getDb, rpcValue, isMissingFunction } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
 import { getConfig } from "../../lib/config.js";
 import { json, fail, readJson, methodNotAllowed, originOf } from "../../lib/http.js";
 import { removeTransfer } from "../../lib/gc.js";
-import { touchFileExpiry } from "../../lib/files.js";
 
 export async function onRequest(ctx) {
   const { request } = ctx;
@@ -19,9 +18,11 @@ export async function handle({ request, env }) {
 
   if (!code) return fail("缺少短码");
 
+  // 这一次读记录省不掉：确认对象存在要拿 blob_key 去问对象存储，
+  // 而"库看不见对象存储"正是这条链路压不到一次往返的根因。
   const { data: row, error } = await db
     .from("transfers")
-    .select("*")
+    .select("id, code, blob_key, status, created_at, expires_at, file_id")
     .eq("code", code)
     .maybeSingle();
   if (error) return fail(error.message, 500);
@@ -31,7 +32,12 @@ export async function handle({ request, env }) {
   // 短码是 init 响应里才发的，猜到它本身就不容易，这里以短码为准。
   // API Key 已鉴权时同理，不再比对来源 IP。
   if (row.status === "ready") {
-    return json({ ok: true, code, already: true, shareUrl: `${originOf(request, cfg.baseUrl)}/d/${row.code}` });
+    return json({
+      ok: true,
+      code,
+      already: true,
+      shareUrl: `${originOf(request, cfg.baseUrl)}/d/${row.code}`,
+    });
   }
   if (row.status !== "pending") return fail("当前状态不可确认", 409);
 
@@ -54,14 +60,26 @@ export async function handle({ request, env }) {
     return fail("文件尚未上传完成，请稍后重试", 409);
   }
 
-  const { error: updateError } = await db
-    .from("transfers")
-    .update({ status: "ready", size_bytes: Math.round(size) })
-    .eq("id", row.id);
-  if (updateError) return fail(updateError.message, 500);
+  // 转正 + 延长文件保留期，一条语句里完成（原来是两次往返）
+  const confirmed = await db.rpc("confirm_upload", {
+    p_code: code,
+    p_size_bytes: Math.round(size),
+  });
+  if (confirmed.error) {
+    if (isMissingFunction(confirmed.error)) return fail("服务正在升级，请稍后再试", 503);
+    return fail(confirmed.error.message, 500);
+  }
 
-  // 文件行的保留期必须覆盖这条分享，否则分享还在、字节可能先被回收
-  await touchFileExpiry(db, row.file_id, row.expires_at);
+  // not_pending 通常是并发下另一次 confirm 抢先转正了：结果一致，按成功回
+  const value = rpcValue(confirmed.data);
+  if (!value?.ok) {
+    return json({
+      ok: true,
+      code,
+      already: true,
+      shareUrl: `${originOf(request, cfg.baseUrl)}/d/${code}`,
+    });
+  }
 
   return json({
     ok: true,

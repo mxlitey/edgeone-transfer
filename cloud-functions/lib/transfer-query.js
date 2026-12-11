@@ -1,3 +1,5 @@
+import { rpcValue, isMissingFunction } from "./db.js";
+
 // 管理端与 v1 API 共用的查询层：两处返回结构必须一致，
 // 否则同一个文件在后台和 API 里"过期时间"、"剩余次数"口径会对不上。
 //
@@ -14,100 +16,48 @@ export function toPublicRow(row, { withPasscode = false } = {}) {
   };
 }
 
-// 关键词搜索单条查询的扫描上限。临时中转的记录只活 24 小时，量级远小于这个数；
-// 真到了要全表模糊搜的程度，该上 SQL 函数而不是在这里硬撑。
-const SEARCH_SCAN = 300;
-
-// 一次翻页只取当前页（range），不再把整张表拉进函数再切片。
-// 总数与当前页并行发出：两条请求各走一条连接，总耗时取决于慢的那条，而不是相加。
+/**
+ * 后台列表：当页 + 总数 + 统计，由 `admin_transfers_page` 一次往返给全。
+ *
+ * 之前这里是三条请求（当页、总数、统计）叠两层并行，而且客户端没有 or()，
+ * 关键词搜索得拆成两条 ilike 再在内存里合并去重、排序、切片——分页与总数
+ * 还可能对不上。搬进 SQL 后 or 是免费的，总数和当页共用同一个 where 条件。
+ */
 export async function listTransfers(
   db,
   { page = 1, pageSize = 10, status = "", q = "", withPasscode = false } = {},
 ) {
-  const mapRow = (row) => toPublicRow(row, { withPasscode });
   const keyword = String(q || "")
     .replace(/[,()"\\%_]/g, " ")
     .trim()
     .slice(0, 100);
 
-  const from = (page - 1) * pageSize;
-
-  const [rows, total] = await Promise.all([
-    fetchPage(db, { status, keyword, from, pageSize }),
-    fetchTotal(db, { status, keyword }),
-  ]);
-
-  return { items: rows.map(mapRow), total, page, pageSize };
-}
-
-async function fetchPage(db, { status, keyword, from, pageSize }) {
-  if (!keyword) {
-    let query = db.from("transfers").select("*").neq("status", "deleted");
-    if (status) query = query.eq("status", status);
-
-    const { data, error } = await query
-      .order("created_at", { ascending: false })
-      .range(from, from + pageSize - 1);
-    if (error) throw new Error(error.message);
-    return data || [];
-  }
-
-  // 客户端没有 or()（调用直接抛 "query.or is not a function"），
-  // 所以按文件名和按短码拆成两条 ilike 查询，再在内存里合并去重、排序分页。
-  const base = () => {
-    let query = db.from("transfers").select("*").neq("status", "deleted");
-    if (status) query = query.eq("status", status);
-    return query;
-  };
-
-  const [byName, byCode] = await Promise.all([
-    base().ilike("file_name", `%${keyword}%`).limit(SEARCH_SCAN),
-    base().ilike("code", `%${keyword}%`).limit(SEARCH_SCAN),
-  ]);
-
-  const error = byName.error || byCode.error;
-  if (error) throw new Error(error.message);
-
-  const merged = new Map();
-  for (const row of [...(byName.data || []), ...(byCode.data || [])]) merged.set(row.id, row);
-  const rows = [...merged.values()].sort(
-    (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
-  );
-
-  return rows.slice(from, from + pageSize);
-}
-
-// 总数只回一个整数（transfer_count 函数）。迁移没执行时退回"只查 id 再数长度"：
-// 多传一点数据，但至少分页器不会显示 0。
-async function fetchTotal(db, { status, keyword }) {
-  const { data, error } = await db.rpc("transfer_count", {
+  const { data, error } = await db.rpc("admin_transfers_page", {
+    p_page: Math.max(1, Math.floor(page)),
+    p_page_size: Math.min(50, Math.max(1, Math.floor(pageSize))),
     p_status: status || "",
-    p_q: keyword || "",
+    p_q: keyword,
   });
-  if (!error) {
-    const value = Array.isArray(data) ? data[0] : data;
-    if (typeof value === "number") return value;
+
+  if (error) {
+    // 保留错误码，让调用方能区分"函数没装"和"库真的出错"
+    const wrapped = new Error(error.message);
+    wrapped.code = error.code;
+    wrapped.missing = isMissingFunction(error);
+    throw wrapped;
   }
 
-  if (!keyword) {
-    let query = db.from("transfers").select("id").neq("status", "deleted");
-    if (status) query = query.eq("status", status);
-    const { data: rows } = await query;
-    return Array.isArray(rows) ? rows.length : 0;
-  }
+  const payload = rpcValue(data);
+  if (!payload) throw new Error("列表查询未返回结果");
 
-  const base = () => {
-    let query = db.from("transfers").select("id").neq("status", "deleted");
-    if (status) query = query.eq("status", status);
-    return query;
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  return {
+    items: items.map((row) => toPublicRow(row, { withPasscode })),
+    total: Number(payload.total) || 0,
+    page: Number(payload.page) || page,
+    pageSize: Number(payload.pageSize) || pageSize,
+    stats: payload.stats || null,
   };
-  const [byName, byCode] = await Promise.all([
-    base().ilike("file_name", `%${keyword}%`).limit(SEARCH_SCAN),
-    base().ilike("code", `%${keyword}%`).limit(SEARCH_SCAN),
-  ]);
-  const merged = new Set();
-  for (const row of [...(byName.data || []), ...(byCode.data || [])]) merged.add(row.id);
-  return merged.size;
 }
 
 export async function findTransfer(db, code) {

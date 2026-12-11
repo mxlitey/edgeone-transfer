@@ -1,5 +1,6 @@
+import { rpcValue, isMissingFunction } from "./db.js";
 import { getBlobStore } from "./blob.js";
-import { dropFileRow, sweepOrphanFiles } from "./files.js";
+import { sweepOrphanFiles } from "./files.js";
 
 // 每轮处理的条数，避免单次函数执行被大批量删除拖过 maxDuration
 const BATCH = 300;
@@ -15,20 +16,27 @@ const MAX_PAGES = 50;
  *
  * 内容去重之后，同一个 blob_key 可能被多条记录共用（秒传出来的记录都指同一份字节），
  * 所以删对象之前必须先确认没有别的记录还在引用它，否则等于把别人手里的链接删成死链。
+ *
+ * 为什么压不到一次往返：查引用、删对象、删记录必须按这个顺序进行，而删对象是
+ * 对象存储的事，数据库没法插在中间。所以拆成两个库函数，中间夹一次 Blob 删除——
+ * 原本的四次往返（查引用、删对象、删记录、清文件行）变成两次。
  */
 export async function removeTransfer(db, store, row) {
+  if (!row?.id) return { removed: false, reason: "缺少记录 ID" };
+
   let shared = false;
 
-  if (row?.blob_key) {
-    const { data: others, error: refError } = await db
-      .from("transfers")
-      .select("id")
-      .eq("blob_key", row.blob_key)
-      .neq("id", row.id)
-      .limit(1);
+  if (row.blob_key) {
+    const { data, error } = await db.rpc("transfer_shared", {
+      p_blob_key: row.blob_key,
+      p_exclude_id: row.id,
+    });
     // 查不出引用关系时宁可留着对象：留一份垃圾只是占点空间，删错了就是数据丢失
-    if (refError) return { removed: false, reason: `引用检查失败：${refError.message}` };
-    shared = Boolean(others && others.length);
+    if (error) {
+      if (isMissingFunction(error)) return { removed: false, reason: "数据库函数缺失" };
+      return { removed: false, reason: `引用检查失败：${error.message}` };
+    }
+    shared = Boolean(rpcValue(data));
 
     if (!shared) {
       try {
@@ -40,13 +48,18 @@ export async function removeTransfer(db, store, row) {
     }
   }
 
-  const { error } = await db.from("transfers").delete().eq("id", row.id);
-  if (error) return { removed: false, reason: error.message };
+  // 删记录 + 最后一个引用消失时清掉文件信息行（对象已在上面删过了）
+  const { data, error } = await db.rpc("drop_transfer", {
+    p_id: row.id,
+    p_blob_key: row.blob_key || null,
+  });
+  if (error) {
+    if (isMissingFunction(error)) return { removed: false, reason: "数据库函数缺失" };
+    return { removed: false, reason: error.message };
+  }
 
-  // 最后一个引用消失时，文件信息行也一并清掉（对象已在上面删过了）
-  if (!shared && row.blob_key) await dropFileRow(db, row.blob_key);
-
-  return { removed: true, shared };
+  const result = rpcValue(data);
+  return { removed: Boolean(result?.ok), shared: Boolean(result?.shared ?? shared) };
 }
 
 /** 清理已过期（expires_at 已过）的记录 */

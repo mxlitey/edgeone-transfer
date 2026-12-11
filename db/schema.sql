@@ -333,6 +333,278 @@ as $$
 $$;
 
 -- ============================================================
+-- 一次往返完成整段业务
+--
+-- 为什么把这些搬进库：PostgREST 的每次调用都是一次 HTTPS 往返，
+-- 而边缘函数到库隔着区域，往返延迟会随调用次数线性叠加。
+-- 把"读—判—写"压进一个函数，接口侧就只剩一次网络等待。
+--
+-- 唯一的边界是 Blob：签发上传地址、确认对象存在、删除对象这三件
+-- 数据库做不到，所以它们仍留在函数侧，也就决定了 upload_confirm /
+-- release_transfer 这类接口压不到 1 次。
+-- ============================================================
+
+-- ------------------------------------------------------------
+-- 上传：限流 → 内容去重 → 登记文件 → 建分享记录
+-- 返回 { ok, code, blob_key, file_id, deduped }
+-- deduped=true 时不需要再签发上传地址，客户端可直接用分享短码。
+-- ------------------------------------------------------------
+create or replace function public.begin_upload(
+  p_code text,
+  p_blob_key text,
+  p_file_name text,
+  p_content_type text,
+  p_size_bytes bigint,
+  p_content_hash text default null,
+  p_passcode_hash text default null,
+  p_passcode_plain text default null,
+  p_max_downloads integer default 2,
+  p_ttl_seconds integer default 86400,
+  p_uploader_ip text default null,
+  p_rate_bucket text default null,
+  p_rate_limit integer default 10,
+  p_window_seconds integer default 600
+)
+returns json
+language plpgsql
+security definer
+as $$
+declare
+  v_limit json;
+  v_file  public.files;
+  v_dedup boolean := false;
+  v_hash  text := nullif(btrim(coalesce(p_content_hash, '')), '');
+  -- 有效期由库自己算：传秒数而不是时间戳，省掉一次字符串到 timestamptz 的转换风险，
+  -- 也保证 files 与 transfers 两个到期时间是同一个 now()
+  v_ttl   timestamptz := now() + make_interval(secs => greatest(coalesce(p_ttl_seconds, 86400), 60));
+begin
+  if p_rate_bucket is not null then
+    v_limit := public.hit_rate_limit(p_rate_bucket, p_rate_limit, p_window_seconds);
+    if not (v_limit ->> 'allowed')::boolean then
+      return json_build_object(
+        'ok', false, 'reason', 'rate',
+        'retryAfter', coalesce((v_limit ->> 'retryAfter')::integer, p_window_seconds)
+      );
+    end if;
+  end if;
+
+  -- 内容指纹 + 大小都一致才算同一份文件：命中就复用已有 Blob，直接 ready
+  if v_hash is not null then
+    select * into v_file
+      from public.files
+     where content_hash = v_hash and size_bytes = p_size_bytes and expires_at > now()
+     limit 1;
+    v_dedup := v_file.id is not null;
+  end if;
+
+  if v_file.id is null then
+    begin
+      insert into public.files (blob_key, content_hash, content_type, size_bytes, expires_at, uploader_ip)
+      values (p_blob_key, v_hash, p_content_type, p_size_bytes, v_ttl, p_uploader_ip)
+      returning * into v_file;
+    exception when unique_violation then
+      -- 并发下两个请求可能同时判定"未命中"再同时插入，唯一索引裁决后手；
+      -- 此时对方那行已经存在，读回来复用即可（这就是秒传）。
+      select * into v_file
+        from public.files
+       where blob_key = p_blob_key
+          or (v_hash is not null and content_hash = v_hash and size_bytes = p_size_bytes)
+       limit 1;
+      v_dedup := v_file.id is not null;
+    end;
+  end if;
+
+  if v_file.id is null then
+    return json_build_object('ok', false, 'reason', 'file_write_failed');
+  end if;
+
+  -- 保留期只往后推：多条分享共用一份字节时，它必须活到最后一条结束
+  if v_file.expires_at < v_ttl then
+    update public.files set expires_at = v_ttl where id = v_file.id;
+  end if;
+
+  begin
+    insert into public.transfers (
+      code, file_id, blob_key, file_name, content_type, size_bytes, status,
+      passcode_hash, passcode_plain, max_downloads, expires_at, uploader_ip
+    ) values (
+      p_code, v_file.id, v_file.blob_key, p_file_name, p_content_type, p_size_bytes,
+      case when v_dedup then 'ready' else 'pending' end,
+      p_passcode_hash, p_passcode_plain, p_max_downloads, v_ttl, p_uploader_ip
+    );
+  exception when unique_violation then
+    -- 短码撞了：概率约 1/10^9，交给调用方换一个再试，不在库里重试
+    return json_build_object('ok', false, 'reason', 'code_conflict');
+  end;
+
+  return json_build_object(
+    'ok', true, 'code', p_code, 'blob_key', v_file.blob_key,
+    'file_id', v_file.id, 'deduped', v_dedup
+  );
+end;
+$$;
+
+-- ------------------------------------------------------------
+-- 确认上传：转正 + 延长文件保留期，一条语句
+-- 对象是否存在由调用方用 store.list 判定（库看不见对象存储）
+-- ------------------------------------------------------------
+create or replace function public.confirm_upload(p_code text, p_size_bytes bigint default null)
+returns json
+language plpgsql
+security definer
+as $$
+declare
+  v_row public.transfers;
+begin
+  update public.transfers t
+     set status     = 'ready',
+         size_bytes = coalesce(p_size_bytes, t.size_bytes)
+   where t.code = p_code
+     and t.status = 'pending'
+  returning * into v_row;
+
+  if v_row.id is null then
+    return json_build_object('ok', false, 'reason', 'not_pending');
+  end if;
+
+  if v_row.file_id is not null then
+    update public.files f
+       set expires_at = v_row.expires_at
+     where f.id = v_row.file_id and f.expires_at < v_row.expires_at;
+  end if;
+
+  return json_build_object('ok', true, 'code', v_row.code, 'expires_at', v_row.expires_at);
+end;
+$$;
+
+-- ------------------------------------------------------------
+-- 后台列表：当页 + 总数 + 统计，一次往返
+-- 客户端没有 or()，这里替它做（SQL 里 or 是免费的）
+-- ------------------------------------------------------------
+create or replace function public.admin_transfers_page(
+  p_page integer default 1,
+  p_page_size integer default 10,
+  p_status text default '',
+  p_q text default ''
+)
+returns json
+language plpgsql
+security definer
+as $$
+declare
+  v_size   integer := least(greatest(coalesce(p_page_size, 10), 1), 50);
+  v_page   integer := greatest(coalesce(p_page, 1), 1);
+  v_offset integer := (v_page - 1) * v_size;
+  v_q      text    := nullif(btrim(coalesce(p_q, '')), '');
+  v_total  integer;
+  v_items  json;
+begin
+  select count(*) into v_total
+    from public.transfers t
+   where t.status <> 'deleted'
+     and (p_status is null or p_status = '' or t.status = p_status)
+     and (v_q is null or t.file_name ilike '%' || v_q || '%' or t.code ilike '%' || v_q || '%');
+
+  select coalesce(json_agg(x), '[]'::json) into v_items
+    from (
+      select t.id, t.code, t.blob_key, t.file_id, t.file_name, t.content_type,
+             t.size_bytes, t.status, t.max_downloads, t.download_count,
+             t.expires_at, t.created_at, t.last_download_at, t.uploader_ip, t.note,
+             t.passcode_hash, t.passcode_plain
+        from public.transfers t
+       where t.status <> 'deleted'
+         and (p_status is null or p_status = '' or t.status = p_status)
+         and (v_q is null or t.file_name ilike '%' || v_q || '%' or t.code ilike '%' || v_q || '%')
+       order by t.created_at desc
+       limit v_size offset v_offset
+    ) x;
+
+  return json_build_object(
+    'items', v_items, 'total', v_total, 'page', v_page, 'pageSize', v_size,
+    'stats', public.transfer_stats()
+  );
+end;
+$$;
+
+-- ------------------------------------------------------------
+-- 后台改一条：改次数/延期/备注，顺手把文件保留期推上去
+-- 传 null 表示这一项不改
+-- ------------------------------------------------------------
+create or replace function public.patch_transfer(
+  p_id uuid,
+  p_max_downloads integer default null,
+  p_expires_at text default null,
+  p_note text default null
+)
+returns json
+language plpgsql
+security definer
+as $$
+declare
+  v_row public.transfers;
+  v_at  timestamptz := nullif(btrim(coalesce(p_expires_at, '')), '')::timestamptz;
+begin
+  update public.transfers t
+     set max_downloads = coalesce(p_max_downloads, t.max_downloads),
+         expires_at    = coalesce(v_at, t.expires_at),
+         note          = coalesce(p_note, t.note)
+   where t.id = p_id
+  returning * into v_row;
+
+  if v_row.id is null then
+    return json_build_object('ok', false, 'reason', 'not_found');
+  end if;
+
+  -- 延期后文件行的保留期要跟着往后走，否则分享还在、对象可能先被回收
+  if v_at is not null and v_row.file_id is not null then
+    update public.files f
+       set expires_at = v_at
+     where f.id = v_row.file_id and f.expires_at < v_at;
+  end if;
+
+  return json_build_object('ok', true, 'row', to_jsonb(v_row));
+end;
+$$;
+
+-- ------------------------------------------------------------
+-- 删除前的引用检查：这个 Blob 还有没有别的记录在指
+-- 必须单独一次：对象删除要夹在"查引用"和"删记录"之间，
+-- 而删对象是 Blob 的事，数据库插不进去。
+-- ------------------------------------------------------------
+create or replace function public.transfer_shared(p_blob_key text, p_exclude_id uuid)
+returns boolean
+language sql
+security definer
+as $$
+  select exists (
+    select 1 from public.transfers
+     where blob_key = p_blob_key and id <> p_exclude_id
+  );
+$$;
+
+-- 删除记录 + 清文件行（对象已在调用方删过了）
+create or replace function public.drop_transfer(p_id uuid, p_blob_key text default null)
+returns json
+language plpgsql
+security definer
+as $$
+declare
+  v_shared boolean := false;
+begin
+  delete from public.transfers where id = p_id;
+
+  if p_blob_key is not null then
+    select exists (select 1 from public.transfers where blob_key = p_blob_key) into v_shared;
+    if not v_shared then
+      delete from public.files where blob_key = p_blob_key;
+    end if;
+  end if;
+
+  return json_build_object('ok', true, 'shared', v_shared);
+end;
+$$;
+
+-- ============================================================
 -- 数据访问策略
 -- 表默认仅服务端私钥可访问；浏览器一律走 Cloud Functions。
 -- 这里显式撤销匿名角色权限，避免误开放。

@@ -1,16 +1,18 @@
-import { getDb } from "../../../lib/db.js";
+import { getDb, rpcValue, isMissingFunction } from "../../../lib/db.js";
 import { getBlobStore } from "../../../lib/blob.js";
 import { removeTransfer } from "../../../lib/gc.js";
-import { touchFileExpiry } from "../../../lib/files.js";
 import { requireAdmin } from "../../../lib/security.js";
 import { json, fail, readJson, methodNotAllowed } from "../../../lib/http.js";
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function onRequest({ request, params, env }) {
   const admin = requireAdmin(request, env);
   if (!admin) return fail("未授权", 401);
 
   const id = String(params?.id || "").trim();
-  if (!id) return fail("缺少记录 ID");
+  // 非法 ID 直接当"不存在"：让它进到库里只会换来一条 22P02 语法错误
+  if (!UUID.test(id)) return fail("记录不存在", 404);
 
   if (request.method === "DELETE") {
     return removeFile({ env, id });
@@ -50,7 +52,7 @@ async function updateFile({ request, env, id }) {
     if (!Number.isInteger(value) || value < 1 || value > 10) {
       return fail("下载次数需为 1-10 的整数");
     }
-    patch.max_downloads = value;
+    patch.p_max_downloads = value;
   }
 
   if (body.expiresAt != null) {
@@ -58,35 +60,33 @@ async function updateFile({ request, env, id }) {
     if (!Number.isFinite(ts) || ts <= Date.now()) {
       return fail("过期时间必须晚于当前时间");
     }
-    patch.expires_at = new Date(ts).toISOString();
+    patch.p_expires_at = new Date(ts).toISOString();
   }
 
   if (body.note != null) {
-    patch.note = String(body.note).slice(0, 200);
+    patch.p_note = String(body.note).slice(0, 200);
   }
 
   if (Object.keys(patch).length === 0) return fail("没有可更新的字段");
 
-  const { data, error } = await db
-    .from("transfers")
-    .update(patch)
-    .eq("id", id)
-    .select()
-    .maybeSingle();
-  if (error) return fail(error.message, 500);
-  if (!data) return fail("记录不存在", 404);
+  // 改字段 + 回读 + 推文件保留期，一次往返（原来是两次）
+  const { data, error } = await db.rpc("patch_transfer", { p_id: id, ...patch });
+  if (error) {
+    if (isMissingFunction(error)) return fail("服务正在升级，请稍后再试", 503);
+    return fail(error.message, 500);
+  }
 
-  // 延期后文件行的保留期要跟着往后走，否则分享还在、对象可能先被回收
-  if (patch.expires_at) await touchFileExpiry(db, data.file_id, patch.expires_at);
+  const value = rpcValue(data);
+  if (!value?.ok || !value.row) return fail("记录不存在", 404);
 
-  const { passcode_hash: _omit, ...rest } = data;
+  const { passcode_hash: passcodeHash, ...rest } = value.row;
   return json({
     ok: true,
     item: {
       ...rest,
-      hasPasscode: Boolean(_omit),
-      remainingDownloads: Math.max(0, data.max_downloads - data.download_count),
-      expired: new Date(data.expires_at).getTime() <= Date.now(),
+      hasPasscode: Boolean(passcodeHash),
+      remainingDownloads: Math.max(0, rest.max_downloads - rest.download_count),
+      expired: new Date(rest.expires_at).getTime() <= Date.now(),
     },
   });
 }

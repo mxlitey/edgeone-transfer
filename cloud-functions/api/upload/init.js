@@ -1,43 +1,22 @@
-import { getDb } from "../../lib/db.js";
+import { getDb, rpcValue, isMissingFunction } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
 import { getConfig } from "../../lib/config.js";
-import { hashCode, randomPasscode } from "../../lib/security.js";
-import { allocateCode } from "../../lib/code.js";
-import { createFile, findReusableFile, newBlobKey, touchFileExpiry } from "../../lib/files.js";
+import { hashCode, randomCode, randomPasscode } from "../../lib/security.js";
+import { newBlobKey } from "../../lib/files.js";
 import { json, fail, readJson, getIp, methodNotAllowed, originOf } from "../../lib/http.js";
-import { hitRateLimit } from "../../lib/rate.js";
 import { sweepPending } from "../../lib/gc.js";
 
 // 每次上传顺带回收几条僵尸上传：不依赖 cron 频率，也不额外占用一次函数调用
 const PIGGYBACK_SWEEP = 3;
 
+// 短码撞库时换一个重试。概率约 1/10^9，重试纯粹是兜底：
+// 分配与写入都在库里完成，客户端唯一能做的是"再问一次"。
+const CODE_ATTEMPTS = 6;
+
 /** 内容指纹只接受 64 位十六进制，其余一律视为"没提供"（老客户端不传也能正常上传） */
 function normalizeHash(value) {
   const text = typeof value === "string" ? value.trim().toLowerCase() : "";
   return /^[a-f0-9]{64}$/.test(text) ? text : "";
-}
-
-/**
- * 写记录，并在老库缺列时自动降级。
- *
- * 线上的表可能还没跑迁移脚本（没有 passcode_plain / file_id），
- * 这时数据库会点名是哪一列不存在。上传不该因为少一列就失败：
- * 去掉那一列再写一次，功能退化成"没有这个增强"而已。
- */
-async function insertRow(db, row) {
-  const payload = { ...row };
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const { error } = await db.from("transfers").insert(payload);
-    if (!error) return null;
-
-    const message = String(error.message || "");
-    const missing = ["passcode_plain", "file_id"].filter(
-      (column) => Object.hasOwn(payload, column) && message.includes(column),
-    );
-    if (missing.length === 0) return error;
-    for (const column of missing) delete payload[column];
-  }
-  return new Error("写入记录失败");
 }
 
 export async function onRequest(ctx) {
@@ -77,25 +56,15 @@ export async function handle({ request, env, waitUntil }, options = {}) {
   // 默认桶必须与网页完全一致（upload:<ip>），这样 MCP 匿名调用不会绕开网页配额，
   // 也不会另起一个桶导致"网页被限了、MCP 还能传"的口径分裂。
   const windowSeconds = options.windowSeconds ?? 600;
-  let limit = { allowed: true };
-  if (!options.skipRateLimit) {
-    const bucket = options.bucket || `upload:${ip}`;
-    const limitCount = options.limit ?? 10;
-    limit = await hitRateLimit(db, bucket, limitCount, windowSeconds);
-  }
-  if (!limit.allowed) {
-    return json({ error: "上传过于频繁，请稍后再试" }, 429, {
-      "retry-after": String(limit.retryAfter || windowSeconds),
-    });
-  }
+  const bucket = options.skipRateLimit ? null : options.bucket || `upload:${ip}`;
+  const limitCount = options.limit ?? 10;
 
   const store = getBlobStore(env);
 
-  // 短码分配与僵尸回收并行，避免回收动作拖慢上传响应
+  // 僵尸回收与主流程并行，且挂在 waitUntil 上——它不该占用户的等待时间
   const sweepTask = sweepPending(db, store, cfg.pendingTtlSeconds, PIGGYBACK_SWEEP).catch(
     () => null,
   );
-  const code = await allocateCode(db);
 
   const expiresAt = new Date(Date.now() + cfg.ttlSeconds * 1000).toISOString();
   const uploadExpiresAt = new Date(Date.now() + cfg.uploadUrlTtlSeconds * 1000).toISOString();
@@ -104,103 +73,84 @@ export async function handle({ request, env, waitUntil }, options = {}) {
   // 丢了提取码就得重传文件，这个代价比"管理员能看见自己站的提取码"更高。
   const passcode = needsPasscode ? randomPasscode() : "";
 
-  // 内容指纹：只认 64 位十六进制，其它一律当作"调用方没提供"。
-  const contentHash = normalizeHash(body.contentHash);
-  const sizeBytes = Math.round(size);
-
-  // 文件元信息单独一张表：一个 Blob 一行，多条分享引用它。
-  // 表还没建（迁移没跑）时这几个调用都返回 null，下面自动退回单表的老结构。
-  let file = contentHash ? await findReusableFile(db, contentHash, sizeBytes) : null;
-  const deduped = Boolean(file);
-
-  let blobKey = file?.blob_key || "";
-  if (!blobKey) {
-    blobKey = newBlobKey();
-    file = await createFile(db, {
-      blobKey,
-      contentHash,
-      contentType,
-      sizeBytes,
-      expiresAt,
-      ip,
-    });
-  }
-  const fileId = file?.id || null;
-
-  // 无论复用还是新建，都要让文件保留期覆盖这条分享的到期时间
-  await touchFileExpiry(db, fileId, expiresAt);
-
-  if (deduped) {
-    // 秒传：新记录直接指向已有的 Blob，状态就是 ready，不需要再走 PUT + confirm。
-    // 存储里只有一份字节，而每条记录各自持有自己的短码、提取码、次数和有效期。
-    const dedupedRow = {
-      code,
-      file_id: fileId,
-      blob_key: blobKey,
-      file_name: fileName,
-      content_type: contentType,
-      size_bytes: sizeBytes,
-      status: "ready",
-      passcode_hash: passcode ? hashCode(passcode, cfg.tokenSecret) : null,
-      passcode_plain: passcode || null,
-      max_downloads: maxDownloads,
-      expires_at: expiresAt,
-      uploader_ip: ip,
-    };
-    const insertError = await insertRow(db, dedupedRow);
-    if (!insertError) {
-      if (typeof waitUntil === "function") waitUntil(sweepTask);
-      else await sweepTask;
-      return json({
-        code,
-        blobKey,
-        deduped: true,
-        uploadUrl: null,
-        expiresAt,
-        uploadExpiresAt,
-        maxDownloads,
-        passcode: passcode || null,
-        shareUrl: `${originOf(request, cfg.baseUrl)}/d/${code}`,
-      });
-    }
-    // 复用这条路走不通（写库失败）就退回普通上传，让用户还能把文件传上去
-  }
-
-  const row = {
-    code,
-    file_id: fileId,
-    blob_key: blobKey,
-    file_name: fileName,
-    content_type: contentType,
-    size_bytes: sizeBytes,
-    status: "pending",
-    passcode_hash: passcode ? hashCode(passcode, cfg.tokenSecret) : null,
-    passcode_plain: passcode || null,
-    max_downloads: maxDownloads,
-    expires_at: expiresAt,
-    uploader_ip: ip,
+  // 限流 → 内容去重（秒传）→ 登记文件行 → 建分享记录，全在库里一次完成。
+  // 之前这是七次串行往返：限流 → 分短码 → 查指纹 → 写 files → 读回 files
+  // → 查文件保留期 → 写 transfers，每一次都得等上一次的结果。
+  const args = {
+    p_blob_key: newBlobKey(),
+    p_file_name: fileName,
+    p_content_type: contentType,
+    p_size_bytes: Math.round(size),
+    p_content_hash: normalizeHash(body.contentHash) || null,
+    p_passcode_hash: passcode ? hashCode(passcode, cfg.tokenSecret) : null,
+    p_passcode_plain: passcode || null,
+    p_max_downloads: maxDownloads,
+    // 传有效期秒数而不是时间戳：库自己算 now() + ttl，
+    // 省掉一次字符串到 timestamptz 的转换，也保证两个到期时间同源
+    p_ttl_seconds: cfg.ttlSeconds,
+    p_uploader_ip: ip,
+    p_rate_bucket: bucket,
+    p_rate_limit: limitCount,
+    p_window_seconds: windowSeconds,
   };
 
-  const writeError = await insertRow(db, row);
-  if (writeError) return fail(`写入记录失败：${writeError.message}`, 500);
+  let result = null;
+  let code = "";
+  for (let attempt = 0; attempt < CODE_ATTEMPTS; attempt += 1) {
+    code = randomCode(7);
+    const { data, error } = await db.rpc("begin_upload", { ...args, p_code: code });
+    if (error) {
+      if (isMissingFunction(error)) return fail("服务正在升级，请稍后再试", 503);
+      return fail(`写入记录失败：${error.message}`, 500);
+    }
+    result = rpcValue(data);
+    // 短码冲突就换一个再问；其余结论（成功 / 限流）没有必要重试
+    if (result?.ok || result?.reason !== "code_conflict") break;
+  }
 
-  const { url } = await store.createUploadUrl(blobKey, {
-    expireSeconds: cfg.uploadUrlTtlSeconds,
-    contentType,
-  });
+  if (!result) return fail("写入记录失败：数据库未返回结果", 500);
+
+  if (!result.ok) {
+    if (result.reason === "rate") {
+      return json({ error: "上传过于频繁，请稍后再试" }, 429, {
+        "retry-after": String(result.retryAfter || windowSeconds),
+      });
+    }
+    if (result.reason === "code_conflict") return fail("短码分配失败，请重试", 500);
+    return fail("写入记录失败，请稍后再试", 500);
+  }
+
+  const finalCode = result.code || code;
+  const finalBlobKey = result.blob_key;
+
+  // 秒传命中时不必再签发上传地址：字节已经在存储里，记录直接就是 ready
+  let uploadUrl = null;
+  if (!result.deduped) {
+    try {
+      const created = await store.createUploadUrl(finalBlobKey, {
+        expireSeconds: cfg.uploadUrlTtlSeconds,
+        contentType,
+      });
+      uploadUrl = created?.url || null;
+    } catch (error) {
+      return fail(`签发上传地址失败：${error.message}`, 500);
+    }
+    if (!uploadUrl) return fail("签发上传地址失败", 500);
+  }
 
   // 兜底等待（不阻塞结果正确性，只是让回收尽量完成）
   if (typeof waitUntil === "function") waitUntil(sweepTask);
   else await sweepTask;
 
   return json({
-    code,
-    blobKey,
-    uploadUrl: url,
+    code: finalCode,
+    blobKey: finalBlobKey,
+    deduped: Boolean(result.deduped),
+    uploadUrl,
     expiresAt,
     uploadExpiresAt,
     maxDownloads,
     passcode: passcode || null,
-    shareUrl: `${originOf(request, cfg.baseUrl)}/d/${code}`,
+    shareUrl: `${originOf(request, cfg.baseUrl)}/d/${finalCode}`,
   });
 }
