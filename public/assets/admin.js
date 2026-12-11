@@ -116,9 +116,8 @@ async function loadList() {
 function renderStats(raw) {
   const stats = Array.isArray(raw) ? raw[0] : raw;
   const s = stats || {};
-  // 文件总数取 Blob 里的真实数量（内容去重后），分享条数放在副标题里
+  // 文件总数取文件元数据表里的真实数量（内容去重后），不是分享条数
   $("#statTotal").textContent = s.files ?? s.total ?? "—";
-  $("#statShares").textContent = s.total ? `共 ${s.total} 条分享` : "";
   $("#statReady").textContent = s.ready ?? "—";
   $("#statBytes").textContent = formatBytes(s.bytes ?? 0);
   $("#statExpired").textContent = s.expired ?? "—";
