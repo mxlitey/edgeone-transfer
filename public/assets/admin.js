@@ -116,7 +116,9 @@ async function loadList() {
 function renderStats(raw) {
   const stats = Array.isArray(raw) ? raw[0] : raw;
   const s = stats || {};
-  $("#statTotal").textContent = s.total ?? "—";
+  // 文件总数取 Blob 里的真实数量（内容去重后），分享条数放在副标题里
+  $("#statTotal").textContent = s.files ?? s.total ?? "—";
+  $("#statShares").textContent = s.total ? `共 ${s.total} 条分享` : "";
   $("#statReady").textContent = s.ready ?? "—";
   $("#statBytes").textContent = formatBytes(s.bytes ?? 0);
   $("#statExpired").textContent = s.expired ?? "—";
@@ -164,7 +166,6 @@ function renderRows() {
           <td>
             <div class="actions">
               <button class="btn btn-ghost btn-sm" data-action="extend">延期1天</button>
-              <button class="btn btn-ghost btn-sm" data-action="toggle">${item.status === "disabled" ? "启用" : "停用"}</button>
               <button class="btn btn-danger btn-sm" data-action="delete">删除</button>
             </div>
           </td>
@@ -228,22 +229,6 @@ rows.addEventListener("click", async (event) => {
         body: { expiresAt: next },
       });
       toast("已延期 1 天", "success");
-      loadList();
-    } catch (error) {
-      toast(error.message, "error");
-    }
-    return;
-  }
-
-  if (action === "toggle") {
-    const nextStatus = item?.status === "disabled" ? "ready" : "disabled";
-    try {
-      await api(`/api/admin/files/${id}`, {
-        method: "PATCH",
-        headers: authHeaders(),
-        body: { status: nextStatus },
-      });
-      toast(nextStatus === "disabled" ? "已停用" : "已启用", "success");
       loadList();
     } catch (error) {
       toast(error.message, "error");

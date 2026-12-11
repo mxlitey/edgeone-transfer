@@ -152,8 +152,8 @@ $$;
 
 -- ============================================================
 -- 管理页统计
--- 条数按"分享记录"算，占用空间按"不同的文件"算——
--- 同一份内容分享三次只占一份空间，统计口径要和实际存储一致。
+-- files 是 Blob 里的真实文件数（内容去重后），total 是分享条数——
+-- 同一份内容分享三次：files 计 1，total 计 3，占用空间也只算一份。
 -- ============================================================
 create or replace function public.transfer_stats()
 returns json
@@ -161,6 +161,7 @@ language sql
 security definer
 as $$
   select json_build_object(
+    'files',   (select count(*) from public.files),
     'total',   (select count(*) from public.transfers where status <> 'deleted'),
     'ready',   (select count(*) from public.transfers
                  where status = 'ready' and expires_at > now()),

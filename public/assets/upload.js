@@ -276,5 +276,11 @@ function showResult(fileName, shareUrl, passcode, maxDownloads, expiresAt) {
     toast(ok ? "已复制，粘贴发给对方即可" : "复制失败，请手动选择文字", ok ? "success" : "error");
   });
 
+  // 只要链接的场景（对方自己在页面上填提取码）：单独复制，省得再删掉多余的两行
+  $("#copyLink").addEventListener("click", async () => {
+    const ok = await copyText(shareUrl);
+    toast(ok ? "链接已复制" : "复制失败，请手动选择文字", ok ? "success" : "error");
+  });
+
   $("#again").addEventListener("click", () => location.reload());
 }

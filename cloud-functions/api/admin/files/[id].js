@@ -61,13 +61,6 @@ async function updateFile({ request, env, id }) {
     patch.expires_at = new Date(ts).toISOString();
   }
 
-  if (body.status != null) {
-    if (!["ready", "disabled"].includes(body.status)) {
-      return fail("状态仅支持 ready / disabled");
-    }
-    patch.status = body.status;
-  }
-
   if (body.note != null) {
     patch.note = String(body.note).slice(0, 200);
   }
