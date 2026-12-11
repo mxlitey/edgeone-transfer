@@ -32,15 +32,15 @@ h1,h2,h3,p{margin:0}
 .hero{padding:52px 0 30px;text-align:center}
 .hero h1{font-size:29px;letter-spacing:-.02em;font-weight:650;margin-bottom:0}
 
-.drop{border:1.5px dashed var(--border-strong);border-radius:12px;padding:42px 24px;text-align:center;transition:.15s;cursor:pointer;background:#fcfcfd}
+.drop{border:1.5px dashed var(--border-strong);border-radius:12px;padding:42px 24px;min-height:184px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;transition:.15s;cursor:pointer;background:#fcfcfd}
 .drop:hover,.drop.over{border-color:var(--accent);background:var(--accent-soft)}
 .drop-hint svg{color:var(--accent);margin-bottom:10px}
 .drop-title{font-size:14.5px;font-weight:550}
 .drop-sub{font-size:12.5px;color:var(--faint);margin-top:4px}
-/* 选中文件后上传框自动收成一行：框还是原来那个框，页面不会因为多出一块而变长 */
-.drop.has-file{padding:14px;text-align:left}
+/* 选中的文件放进框内：框高固定不变（和空状态一致），只把内容换成一整行 */
 .drop.has-file .drop-hint{display:none}
 .drop.has-file .file-row{margin-top:0;border:0;background:transparent;padding:4px 2px}
+.drop #filePreview{width:100%}
 .drop .file-meta{text-align:left}
 .drop .file-ic svg{margin-bottom:0}
 
