@@ -25,6 +25,20 @@ export async function findReusableFile(db, contentHash, sizeBytes) {
   return data[0];
 }
 
+/**
+ * 文件元数据表的总量：真实文件数与占用字节。
+ * 线上统计函数可能是旧版（没有 files 字段），后台就靠这里兜底，
+ * 不必为了一个计数再让用户去控制台执行一遍 SQL。
+ * 表不存在时返回 null，调用方继续用旧口径。
+ */
+export async function fileTotals(db) {
+  const { data, error } = await db.from("files").select("size_bytes");
+  if (error || !Array.isArray(data)) return null;
+  let bytes = 0;
+  for (const row of data) bytes += Number(row.size_bytes) || 0;
+  return { files: data.length, bytes };
+}
+
 /** 登记一个新文件；表不存在时返回 null，调用方据此走旧的双表合一逻辑 */
 export async function createFile(db, { blobKey, contentHash, contentType, sizeBytes, expiresAt, ip }) {
   const row = {

@@ -1,5 +1,6 @@
 import { $, api, formatBytes, formatDate, toast, copyText, escapeHtml } from "./common.js";
 import { fileHash } from "./hash.js";
+import { addRecord, initHistory, shareTextOf } from "./history.js";
 
 const MAX_BYTES = 25 * 1024 * 1024;
 const TTL_SECONDS = 24 * 3600;
@@ -18,6 +19,14 @@ const resultCard = $("#result");
 let selectedFile = null;
 let currentXhr = null;
 let state = "idle"; // idle | uploading | finishing
+
+// 分享链接末尾那一段就是短码，取出来当记录的主键（用于去重与 /d/ 跳转）
+function codeFromShareUrl(shareUrl) {
+  const parts = String(shareUrl || "").split("?")[0].split("/").filter(Boolean);
+  return parts[parts.length - 1] || "";
+}
+
+initHistory();
 
 dropZone.addEventListener("click", () => fileInput.click());
 fileInput.addEventListener("change", () => {
@@ -259,10 +268,19 @@ function showResult(fileName, shareUrl, passcode, maxDownloads, expiresAt) {
 
   // 一段能直接粘进聊天框的文案：分享内容、链接、提取码各占一行。
   // 用 \n 拼装后交给 textContent，文件名里的尖括号之类不会被当 HTML 执行。
-  const lines = [`分享内容：${fileName}`, `分享链接：${shareUrl}`];
-  if (passcode) lines.push(`提取码：${passcode}`);
-  const shareText = lines.join("\n");
+  const shareText = shareTextOf({ fileName, shareUrl, passcode });
   $("#shareText").textContent = shareText;
+
+  // 记一笔到本机：刷新页面、关掉标签页之后还能找回链接和提取码
+  addRecord({
+    code: codeFromShareUrl(shareUrl),
+    fileName,
+    shareUrl,
+    passcode: passcode || "",
+    size: selectedFile?.size || 0,
+    maxDownloads,
+    expiresAt: expiresAt || "",
+  });
 
   const expiryText = expiresAt ? `${formatDate(expiresAt)} 失效` : `${TTL_SECONDS / 3600} 小时后失效`;
 

@@ -1,5 +1,6 @@
 import { getDb } from "../../lib/db.js";
 import { requireAdmin } from "../../lib/security.js";
+import { fileTotals } from "../../lib/files.js";
 import { listTransfers } from "../../lib/transfer-query.js";
 import { json, fail, methodNotAllowed } from "../../lib/http.js";
 
@@ -19,7 +20,16 @@ export async function onRequest({ request, env }) {
   try {
     // 管理后台要看提取码明文（用户丢了提取码得能找回），MCP 与 v1 API 不给。
     const result = await listTransfers(db, { page, pageSize, status, q, withPasscode: true });
-    const { data: stats } = await db.rpc("transfer_stats");
+    const { data: rawStats } = await db.rpc("transfer_stats");
+    let stats = Array.isArray(rawStats) ? rawStats[0] : rawStats;
+
+    // 统计函数没重建过时不会返回 files：文件数与占用空间直接按文件元数据表算，
+    // 免得"文件总数"退回去数分享条数（同一份内容分享三次不该算三个文件）。
+    if (!stats || stats.files == null) {
+      const totals = await fileTotals(db);
+      if (totals) stats = { ...(stats || {}), files: totals.files, bytes: totals.bytes };
+    }
+
     return json({ ...result, stats: stats || null });
   } catch (error) {
     return fail(error.message, 500);

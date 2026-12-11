@@ -32,6 +32,11 @@ function renderError(message) {
     <a class="btn btn-ghost btn-block" href="/">返回上传页</a>`;
 }
 
+// 下载按钮是否可点：过期/次数用完/未就绪一律锁死；
+// 需要提取码时，没填满 4 位也锁死——空输入框配一个亮着的按钮，
+// 只会让用户点一下再收一句"提取码错误"，不如一开始就灰着。
+let syncDownloadButton = () => {};
+
 function render(info) {
   const remaining = info.remainingDownloads;
 
@@ -53,25 +58,38 @@ function render(info) {
         <label for="pc">提取码</label>
         <input id="pc" type="text" maxlength="4" autocomplete="off"
                autocapitalize="off" autocorrect="off" spellcheck="false"
-               placeholder="4 位字母或数字">
+               placeholder="请输入 4 位提取码">
       </div>` : ""}
 
     <div id="msg"></div>
 
-    <button class="btn btn-block" id="dlBtn" ${info.downloadable ? "" : "disabled"}>
+    <button class="btn btn-block" id="dlBtn" disabled>
       ${info.expired ? "链接已过期" : remaining <= 0 ? "下载次数已用完" : info.status !== "ready" ? "文件准备中" : "下载文件"}
     </button>`;
 
-  if (info.downloadable) {
-    $("#dlBtn").addEventListener("click", () => startDownload(info));
-  }
+  const btn = $("#dlBtn");
+  const pcInput = $("#pc");
+  const passcodeMissing = () => Boolean(info.needsPasscode) && (pcInput?.value.trim().length || 0) < 4;
+
+  syncDownloadButton = () => {
+    btn.disabled = !info.downloadable || passcodeMissing();
+  };
+  syncDownloadButton();
 
   // 提取码只含小写字母与数字。移动端输入法常把首字母自动大写，
   // 这里边输入边归一化，让框里显示的就是真正会被提交的值——看得见，就不会对不上。
-  $("#pc")?.addEventListener("input", (event) => {
+  pcInput?.addEventListener("input", (event) => {
     const el = event.target;
     el.value = el.value.toLowerCase().replace(/[^a-z0-9]/g, "");
+    syncDownloadButton();
   });
+
+  // 填完直接回车就能下，不用再挪到按钮上
+  pcInput?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !btn.disabled) startDownload(info);
+  });
+
+  btn.addEventListener("click", () => startDownload(info));
 }
 
 async function startDownload(info) {
@@ -124,8 +142,9 @@ async function startDownload(info) {
 
     toast("下载已开始", "success");
     if (remaining > 0) {
-      btn.disabled = false;
       btn.textContent = "再次下载";
+      // 提取码输过一次还留在框里，这里只是重新过一次门控条件
+      syncDownloadButton();
       msg.innerHTML = `<div class="alert alert-info">还剩 ${remaining} 次下载机会</div>`;
     } else {
       btn.disabled = true;
@@ -133,8 +152,8 @@ async function startDownload(info) {
       msg.innerHTML = `<div class="alert alert-info">这是最后一次下载，链接已失效。</div>`;
     }
   } catch (error) {
-    btn.disabled = false;
     btn.textContent = "下载文件";
+    syncDownloadButton();
     // 字节流中断时服务端会把这次名额退回来，所以别让用户以为自己已经损失了一次
     msg.innerHTML = started
       ? `<div class="alert alert-error">下载中断，本次不计入下载次数，可直接重试。</div>`
