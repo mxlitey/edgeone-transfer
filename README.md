@@ -72,14 +72,18 @@ npx edgeone makers dev
 | `ADMIN_TOKEN_SECRET` | 否 | 管理令牌签名密钥，缺省沿用 `ADMIN_PASSWORD` |
 | `TRANSFER_API_KEYS` | 否 | 逗号分隔的 API Key。不配置也能用：不带 Key 时 MCP 匿名可用、与网页共用限流，只是无法列表与删除 |
 | `BLOB_STORE_NAME` | 否 | Blob 命名空间，默认 `transfers`，首次调用自动创建 |
-| `APP_BASE_URL` | 否 | 分享链接前缀；缺省取请求 origin |
+| `APP_BASE_URL` | 否 | 分享链接的域名前缀，例如 `https://file.example.com`。**绑定了自定义域名就建议配上**：函数的 `request.url` 是平台回源域名，不配的话分享链接可能落到内部域名上 |
 | `CRON_SECRET` | 否 | 配置后定时清理接口需带 `x-cron-secret` 头 |
 
 ### 3. 发布
 
+`edgeone.json` 已经指定 `outputDirectory: ./public` 与 `cloudFunctions.maxDuration: 120`，仓库根目录不要当输出目录用——那会把 `README.md`、`package.json`、`edgeone.json` 一起暴露出去。
+
 ```bash
 npx edgeone makers deploy
 ```
+
+Git 集成的项目直接推 `main` 即可，平台会自动构建；构建日志里出现 `none error in configuration file` 就说明配置通过。
 
 ### 4. 验证
 
