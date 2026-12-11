@@ -35,14 +35,12 @@ async function handle({ request, params, env, waitUntil }) {
 
   let passcodeHash = null;
   if (row.passcode_hash) {
-    // 先做形状校验，再动限流：长度或字符集都不对的输入不可能是正确提取码，
-    // 让它先失败，就不会让一个打错字的人白耗掉自己的尝试额度。
     if (!submitted) return json({ error: "需要提取码", requiresPasscode: true }, 401);
+    // 形状不对的输入不可能是正确提取码，先按"提取码错误"拒掉，也就不会白耗限流额度。
+    // 提示语故意不说明长度和字符集：告诉对方"要 4 位、不含 0 o 1 l"等于把规则
+    // 和已排除的字符一起交出去，而对方真正需要的只有一个结论——这个不对。
     if (!isPasscodeShape(submitted)) {
-      return json(
-        { error: "提取码为 4 位小写字母或数字，不含 0 o 1 l", requiresPasscode: true },
-        400,
-      );
+      return json({ error: "提取码错误", requiresPasscode: true }, 403);
     }
 
     // 4 位、字符集 32 → 1,048,576 种组合，是纯数字（1 万）的 105 倍；但 4 位的安全

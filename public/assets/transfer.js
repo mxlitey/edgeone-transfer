@@ -80,14 +80,6 @@ async function startDownload(info) {
   const passcodeInput = $("#pc");
   const passcode = passcodeInput ? passcodeInput.value.trim().toLowerCase() : "";
 
-  // 这里只做"看起来像不像 4 位"的粗筛，避免为一个明显不成立的输入白耗服务端限流额度。
-  // 具体字符集（不含 0 o 1 l）由服务端判定——前端复制一份规则迟早会和服务端分叉。
-  if (info.needsPasscode && !/^[a-z0-9]{4}$/.test(passcode)) {
-    msg.innerHTML = `<div class="alert alert-error">请输入 4 位提取码（小写字母或数字）</div>`;
-    passcodeInput?.focus();
-    return;
-  }
-
   btn.disabled = true;
   btn.textContent = "正在下载…";
   msg.innerHTML = "";
@@ -107,7 +99,10 @@ async function startDownload(info) {
       } catch {
         payload = null;
       }
-      throw new Error((payload && payload.error) || `下载失败（HTTP ${response.status}）`);
+      const failure = new Error((payload && payload.error) || `下载失败（HTTP ${response.status}）`);
+      failure.data = payload;
+      failure.status = response.status;
+      throw failure;
     }
 
     // 这里之后失败，说明响应已开始、字节没读完就断了
@@ -144,6 +139,8 @@ async function startDownload(info) {
     msg.innerHTML = started
       ? `<div class="alert alert-error">下载中断，本次不计入下载次数，可直接重试。</div>`
       : `<div class="alert alert-error">${escapeHtml(error.message)}</div>`;
+    // 提取码错了就选中旧值，直接覆盖输入即可，不用先手动删一遍
+    if (!started && error.data?.requiresPasscode) passcodeInput?.select();
   }
 }
 

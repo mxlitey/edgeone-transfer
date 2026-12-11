@@ -11,6 +11,35 @@ import { sweepPending } from "../../lib/gc.js";
 // 每次上传顺带回收几条僵尸上传：不依赖 cron 频率，也不额外占用一次函数调用
 const PIGGYBACK_SWEEP = 3;
 
+/** 内容指纹只接受 64 位十六进制，其余一律视为"没提供"（老客户端不传也能正常上传） */
+function normalizeHash(value) {
+  const text = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return /^[a-f0-9]{64}$/.test(text) ? text : "";
+}
+
+/**
+ * 写记录，并在老库缺列时自动降级。
+ *
+ * 线上的表可能还没跑新版 schema.sql（没有 passcode_plain / content_hash），
+ * 这时数据库会点名是哪一列不存在。上传不该因为少一列就失败：
+ * 去掉那一列再写一次，功能退化成"没有这个增强"而已。
+ */
+async function insertRow(db, row) {
+  const payload = { ...row };
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const { error } = await db.from("transfers").insert(payload);
+    if (!error) return null;
+
+    const message = String(error.message || "");
+    const missing = ["passcode_plain", "content_hash"].filter(
+      (column) => Object.hasOwn(payload, column) && message.includes(column),
+    );
+    if (missing.length === 0) return error;
+    for (const column of missing) delete payload[column];
+  }
+  return new Error("写入记录失败");
+}
+
 export async function onRequest(ctx) {
   const { request } = ctx;
   if (request.method !== "POST") return methodNotAllowed(["POST"]);
@@ -76,26 +105,80 @@ export async function handle({ request, env, waitUntil }, options = {}) {
   // 丢了提取码就得重传文件，这个代价比"管理员能看见自己站的提取码"更高。
   const passcode = needsPasscode ? randomPasscode() : "";
 
+  // 内容指纹：只认 64 位十六进制，其它一律当作"调用方没提供"。
+  // 有了它就能判断这份内容库里是不是已经有一份，从而连字节都不用再传。
+  const contentHash = normalizeHash(body.contentHash);
+  const sizeBytes = Math.round(size);
+
+  // 命中条件全部卡死：内容、字节数、状态可用、未过期。
+  // 只比哈希不比大小，理论上撞库的概率可以忽略，但成本几乎为零，不省这一步。
+  let reusedKey = "";
+  if (contentHash) {
+    const { data: twins, error: twinError } = await db
+      .from("transfers")
+      .select("blob_key")
+      .eq("content_hash", contentHash)
+      .eq("size_bytes", sizeBytes)
+      .eq("status", "ready")
+      .gt("expires_at", new Date().toISOString())
+      .limit(1);
+    // 老库还没有 content_hash 列时这里会报错，按"没有可复用的"继续，不影响正常上传
+    if (!twinError && twins && twins.length) reusedKey = twins[0].blob_key || "";
+  }
+
+  if (reusedKey) {
+    // 秒传：新记录直接指向已有的 Blob，状态就是 ready，不需要再走 PUT + confirm。
+    // 存储里只有一份字节，而每条记录各自持有自己的短码、提取码、次数和有效期。
+    const dedupedRow = {
+      code,
+      blob_key: reusedKey,
+      file_name: fileName,
+      content_type: contentType,
+      size_bytes: sizeBytes,
+      status: "ready",
+      passcode_hash: passcode ? hashCode(passcode, cfg.tokenSecret) : null,
+      passcode_plain: passcode || null,
+      content_hash: contentHash,
+      max_downloads: maxDownloads,
+      expires_at: expiresAt,
+      uploader_ip: ip,
+    };
+    const insertError = await insertRow(db, dedupedRow);
+    if (!insertError) {
+      if (typeof waitUntil === "function") waitUntil(sweepTask);
+      else await sweepTask;
+      return json({
+        code,
+        blobKey: reusedKey,
+        deduped: true,
+        uploadUrl: null,
+        expiresAt,
+        uploadExpiresAt,
+        maxDownloads,
+        passcode: passcode || null,
+        shareUrl: `${originOf(request, cfg.baseUrl)}/d/${code}`,
+      });
+    }
+    // 复用这条路走不通（写库失败）就退回普通上传，让用户还能把文件传上去
+  }
+
   const row = {
     code,
     blob_key: blobKey,
     file_name: fileName,
     content_type: contentType,
-    size_bytes: Math.round(size),
+    size_bytes: sizeBytes,
     status: "pending",
     passcode_hash: passcode ? hashCode(passcode, cfg.tokenSecret) : null,
+    passcode_plain: passcode || null,
+    content_hash: contentHash || null,
     max_downloads: maxDownloads,
     expires_at: expiresAt,
     uploader_ip: ip,
   };
 
-  let { error } = await db.from("transfers").insert({ ...row, passcode_plain: passcode || null });
-  if (error && /passcode_plain/i.test(error.message || "")) {
-    // 老库还没执行新版 schema.sql（没有 passcode_plain 列）：
-    // 退回只存哈希，上传本身不能因为少一列而失败。
-    ({ error } = await db.from("transfers").insert(row));
-  }
-  if (error) return fail(`写入记录失败：${error.message}`, 500);
+  const writeError = await insertRow(db, row);
+  if (writeError) return fail(`写入记录失败：${writeError.message}`, 500);
 
   const { url } = await store.createUploadUrl(blobKey, {
     expireSeconds: cfg.uploadUrlTtlSeconds,

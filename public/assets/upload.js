@@ -1,4 +1,5 @@
-import { $, api, formatBytes, toast, copyText, escapeHtml } from "./common.js";
+import { $, api, formatBytes, formatDate, toast, copyText, escapeHtml } from "./common.js";
+import { fileHash } from "./hash.js";
 
 const MAX_BYTES = 25 * 1024 * 1024;
 const TTL_SECONDS = 24 * 3600;
@@ -173,9 +174,22 @@ submitBtn.addEventListener("click", async () => {
     currentXhr?.abort();
     return;
   }
-  if (state === "finishing" || !selectedFile) return;
+  if (state === "finishing" || state === "hashing" || !selectedFile) return;
+
+  // 先算内容指纹：库里已有同一份内容时，整个上传都能省掉（秒传）。
+  // 算不出来（老浏览器、内存紧张）就给空串，服务端按普通上传处理。
+  state = "hashing";
+  submitBtn.disabled = true;
+  submitBtn.textContent = "校验内容…";
+  let contentHash = "";
+  try {
+    contentHash = await fileHash(selectedFile);
+  } catch {
+    contentHash = "";
+  }
 
   state = "uploading";
+  submitBtn.disabled = false;
   submitBtn.textContent = "取消上传";
   progress.hidden = false;
   setProgress(0);
@@ -196,9 +210,18 @@ submitBtn.addEventListener("click", async () => {
         size: selectedFile.size,
         passcode: needPasscode,
         maxDownloads,
+        contentHash,
       },
     });
     code = init.code;
+
+    // 秒传：服务端复用了已有的 Blob，记录直接就是 ready，不用再 PUT、也不用 confirm
+    if (init.deduped) {
+      toast("云端已有相同内容，秒传完成", "success");
+      resetButton();
+      showResult(selectedFile.name, init.shareUrl, init.passcode, maxDownloads, init.expiresAt);
+      return;
+    }
 
     await putWithProgress(init.uploadUrl, selectedFile, contentType, setProgress);
     uploaded = true;
@@ -210,7 +233,13 @@ submitBtn.addEventListener("click", async () => {
     const done = await confirmWithRetry(code, selectedFile.size);
 
     // 提取码由服务端生成，明文只出现在 init 响应里，confirm 不再返回
-    showResult(selectedFile.name, done.shareUrl || init.shareUrl, init.passcode, maxDownloads);
+    showResult(
+      selectedFile.name,
+      done.shareUrl || init.shareUrl,
+      init.passcode,
+      maxDownloads,
+      done.expiresAt || init.expiresAt,
+    );
   } catch (error) {
     // 对象已完整上传、只是确认失败时不要回收，重试 confirm 还能救回来
     if (!uploaded) await releaseUpload(code);
@@ -224,20 +253,22 @@ submitBtn.addEventListener("click", async () => {
   }
 });
 
-function showResult(fileName, shareUrl, passcode, maxDownloads) {
+function showResult(fileName, shareUrl, passcode, maxDownloads, expiresAt) {
   panel.hidden = true;
   resultCard.hidden = false;
 
-  // 一段能直接粘进聊天框的文案：文件名、链接、提取码各占一行。
+  // 一段能直接粘进聊天框的文案：分享内容、链接、提取码各占一行。
   // 用 \n 拼装后交给 textContent，文件名里的尖括号之类不会被当 HTML 执行。
-  const lines = [fileName, `分享链接：${shareUrl}`];
+  const lines = [`分享内容：${fileName}`, `分享链接：${shareUrl}`];
   if (passcode) lines.push(`提取码：${passcode}`);
   const shareText = lines.join("\n");
   $("#shareText").textContent = shareText;
 
+  const expiryText = expiresAt ? `${formatDate(expiresAt)} 失效` : `${TTL_SECONDS / 3600} 小时后失效`;
+
   $("#resultMeta").innerHTML = `
     <span class="badge badge-blue">可下载 ${maxDownloads} 次</span>
-    <span class="badge badge-gray">${TTL_SECONDS / 3600} 小时后失效</span>
+    <span class="badge badge-gray">${expiryText}</span>
     ${passcode ? '<span class="badge badge-green">已设置提取码</span>' : ""}`;
 
   $("#copyShare").addEventListener("click", async () => {

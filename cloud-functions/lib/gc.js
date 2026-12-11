@@ -11,20 +11,37 @@ const MAX_PAGES = 50;
  * 顺序是"对象优先、记录兜底"：只有 store.delete 成功，才允许删记录。
  * 反过来（先删记录、忽略对象删除失败）会制造无索引的孤儿对象——
  * 而所有清理逻辑都是按记录扫描的，这类对象再也没有被发现的机会。
+ *
+ * 内容去重之后，同一个 blob_key 可能被多条记录共用（秒传出来的记录都指同一份字节），
+ * 所以删对象之前必须先确认没有别的记录还在引用它，否则等于把别人手里的链接删成死链。
  */
 export async function removeTransfer(db, store, row) {
+  let shared = false;
+
   if (row?.blob_key) {
-    try {
-      // SDK 语义：key 不存在时不报错，因此这里抛错基本只有网络/权限问题
-      await store.delete(row.blob_key);
-    } catch (error) {
-      return { removed: false, reason: error?.message || "对象删除失败" };
+    const { data: others, error: refError } = await db
+      .from("transfers")
+      .select("id")
+      .eq("blob_key", row.blob_key)
+      .neq("id", row.id)
+      .limit(1);
+    // 查不出引用关系时宁可留着对象：留一份垃圾只是占点空间，删错了就是数据丢失
+    if (refError) return { removed: false, reason: `引用检查失败：${refError.message}` };
+    shared = Boolean(others && others.length);
+
+    if (!shared) {
+      try {
+        // SDK 语义：key 不存在时不报错，因此这里抛错基本只有网络/权限问题
+        await store.delete(row.blob_key);
+      } catch (error) {
+        return { removed: false, reason: error?.message || "对象删除失败" };
+      }
     }
   }
 
   const { error } = await db.from("transfers").delete().eq("id", row.id);
   if (error) return { removed: false, reason: error.message };
-  return { removed: true };
+  return { removed: true, shared };
 }
 
 /** 清理已过期（expires_at 已过）的记录 */
