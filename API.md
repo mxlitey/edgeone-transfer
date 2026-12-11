@@ -187,7 +187,7 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 
 `x-downloads-remaining` 是扣减后的最终剩余次数，不会再变。
 
-这条逻辑依赖 `db/schema.sql` 里的 `request_download` 等函数，升级时记得**先重跑该脚本、再发代码**。控制台 SQL 编辑器有长度上限，`db/sql/01..07.sql` 是同一份脚本按语句边界切好的分段，按序号执行即可（改 `schema.sql` 后跑 `npm run db:split` 重新生成）。
+这条逻辑依赖 `db/schema.sql` 里的 `request_download` 等函数，升级时记得**先重跑该脚本、再发代码**。控制台 SQL 编辑器有长度上限，`db/sql/01..08.sql` 是同一份脚本按语句边界切好的分段，按序号执行即可（改 `schema.sql` 后跑 `npm run db:split` 重新生成）。
 
 ## 往返次数
 

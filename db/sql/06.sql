@@ -1,4 +1,4 @@
--- schema.sql 第 6/7 段 · 共 21978 字符 · 源文件指纹 d13e2ed9d8c2
+-- schema.sql 第 6/8 段 · 共 22876 字符 · 源文件指纹 0c6f901802b6
 -- 由 db/split.mjs 生成，请勿直接修改；改 schema.sql 后执行 npm run db:split
 
 
@@ -61,7 +61,14 @@ begin
   select count(*) into v_total
     from public.transfers t
    where t.status <> 'deleted'
-     and (p_status is null or p_status = '' or t.status = p_status)
+     and (
+       p_status is null or p_status = ''
+       -- 'ready' 不是直接取列值：真正的"可用"要就绪、没过期、次数还没用完。
+       -- 与 transfer_stats 和 /api/file/:code 三处保持同一判定，改一处就得三处同步。
+       or (p_status = 'ready' and t.status = 'ready' and t.expires_at > now()
+           and t.download_count < t.max_downloads)
+       or (p_status <> 'ready' and t.status = p_status)
+     )
      and (v_q is null or t.file_name ilike '%' || v_q || '%' or t.code ilike '%' || v_q || '%');
 
   select coalesce(json_agg(x), '[]'::json) into v_items
@@ -72,7 +79,14 @@ begin
              t.passcode_hash, t.passcode_plain
         from public.transfers t
        where t.status <> 'deleted'
-         and (p_status is null or p_status = '' or t.status = p_status)
+         and (
+           p_status is null or p_status = ''
+           -- 'ready' 不是直接取列值：真正的"可用"要就绪、没过期、次数还没用完。
+           -- 与 transfer_stats 和 /api/file/:code 三处保持同一判定，改一处就得三处同步。
+           or (p_status = 'ready' and t.status = 'ready' and t.expires_at > now()
+               and t.download_count < t.max_downloads)
+           or (p_status <> 'ready' and t.status = p_status)
+         )
          and (v_q is null or t.file_name ilike '%' || v_q || '%' or t.code ilike '%' || v_q || '%')
        order by t.created_at desc
        limit v_size offset v_offset
@@ -82,45 +96,5 @@ begin
     'items', v_items, 'total', v_total, 'page', v_page, 'pageSize', v_size,
     'stats', public.transfer_stats()
   );
-end;
-$$;
-
--- ------------------------------------------------------------
--- 后台改一条：改次数/延期/备注，顺手把文件保留期推上去
--- 传 null 表示这一项不改
--- ------------------------------------------------------------
-create or replace function public.patch_transfer(
-  p_id uuid,
-  p_max_downloads integer default null,
-  p_expires_at text default null,
-  p_note text default null
-)
-returns json
-language plpgsql
-security definer
-as $$
-declare
-  v_row public.transfers;
-  v_at  timestamptz := nullif(btrim(coalesce(p_expires_at, '')), '')::timestamptz;
-begin
-  update public.transfers t
-     set max_downloads = coalesce(p_max_downloads, t.max_downloads),
-         expires_at    = coalesce(v_at, t.expires_at),
-         note          = coalesce(p_note, t.note)
-   where t.id = p_id
-  returning * into v_row;
-
-  if v_row.id is null then
-    return json_build_object('ok', false, 'reason', 'not_found');
-  end if;
-
-  -- 延期后文件行的保留期要跟着往后走，否则分享还在、对象可能先被回收
-  if v_at is not null and v_row.file_id is not null then
-    update public.files f
-       set expires_at = v_at
-     where f.id = v_row.file_id and f.expires_at < v_at;
-  end if;
-
-  return json_build_object('ok', true, 'row', to_jsonb(v_row));
 end;
 $$;

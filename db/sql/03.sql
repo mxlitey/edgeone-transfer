@@ -1,4 +1,4 @@
--- schema.sql 第 3/7 段 · 共 21978 字符 · 源文件指纹 d13e2ed9d8c2
+-- schema.sql 第 3/8 段 · 共 22876 字符 · 源文件指纹 0c6f901802b6
 -- 由 db/split.mjs 生成，请勿直接修改；改 schema.sql 后执行 npm run db:split
 
 
@@ -116,6 +116,13 @@ as $$
   select count(*)::integer
     from public.transfers t
    where t.status <> 'deleted'
-     and (p_status is null or p_status = '' or t.status = p_status)
+     and (
+       p_status is null or p_status = ''
+       -- 'ready' 不是直接取列值：真正的"可用"要就绪、没过期、次数还没用完。
+       -- 与 transfer_stats 和 /api/file/:code 三处保持同一判定，改一处就得三处同步。
+       or (p_status = 'ready' and t.status = 'ready' and t.expires_at > now()
+           and t.download_count < t.max_downloads)
+       or (p_status <> 'ready' and t.status = p_status)
+     )
      and (p_q is null or p_q = '' or t.file_name ilike '%' || p_q || '%' or t.code ilike '%' || p_q || '%');
 $$;

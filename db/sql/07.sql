@@ -1,7 +1,47 @@
--- schema.sql 第 7/7 段 · 共 21978 字符 · 源文件指纹 d13e2ed9d8c2
+-- schema.sql 第 7/8 段 · 共 22876 字符 · 源文件指纹 0c6f901802b6
 -- 由 db/split.mjs 生成，请勿直接修改；改 schema.sql 后执行 npm run db:split
 
 
+
+-- ------------------------------------------------------------
+-- 后台改一条：改次数/延期/备注，顺手把文件保留期推上去
+-- 传 null 表示这一项不改
+-- ------------------------------------------------------------
+create or replace function public.patch_transfer(
+  p_id uuid,
+  p_max_downloads integer default null,
+  p_expires_at text default null,
+  p_note text default null
+)
+returns json
+language plpgsql
+security definer
+as $$
+declare
+  v_row public.transfers;
+  v_at  timestamptz := nullif(btrim(coalesce(p_expires_at, '')), '')::timestamptz;
+begin
+  update public.transfers t
+     set max_downloads = coalesce(p_max_downloads, t.max_downloads),
+         expires_at    = coalesce(v_at, t.expires_at),
+         note          = coalesce(p_note, t.note)
+   where t.id = p_id
+  returning * into v_row;
+
+  if v_row.id is null then
+    return json_build_object('ok', false, 'reason', 'not_found');
+  end if;
+
+  -- 延期后文件行的保留期要跟着往后走，否则分享还在、对象可能先被回收
+  if v_at is not null and v_row.file_id is not null then
+    update public.files f
+       set expires_at = v_at
+     where f.id = v_row.file_id and f.expires_at < v_at;
+  end if;
+
+  return json_build_object('ok', true, 'row', to_jsonb(v_row));
+end;
+$$;
 
 -- ------------------------------------------------------------
 -- 删除前的引用检查：这个 Blob 还有没有别的记录在指
@@ -106,13 +146,3 @@ begin
   return json_build_object('ok', true, 'removed', v_removed, 'files', v_files);
 end;
 $$;
-
--- ============================================================
--- 数据访问策略
--- 表默认仅服务端私钥可访问；浏览器一律走 Cloud Functions。
--- 这里显式撤销匿名角色权限，避免误开放。
--- ============================================================
-alter table public.transfers enable row level security;
-alter table public.files enable row level security;
-alter table public.rate_limit_events enable row level security;
--- 不加任何 policy = 对 anon / authenticated 全部拒绝，仅 secret key 可用

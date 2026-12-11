@@ -289,7 +289,14 @@ as $$
   select count(*)::integer
     from public.transfers t
    where t.status <> 'deleted'
-     and (p_status is null or p_status = '' or t.status = p_status)
+     and (
+       p_status is null or p_status = ''
+       -- 'ready' 不是直接取列值：真正的"可用"要就绪、没过期、次数还没用完。
+       -- 与 transfer_stats 和 /api/file/:code 三处保持同一判定，改一处就得三处同步。
+       or (p_status = 'ready' and t.status = 'ready' and t.expires_at > now()
+           and t.download_count < t.max_downloads)
+       or (p_status <> 'ready' and t.status = p_status)
+     )
      and (p_q is null or p_q = '' or t.file_name ilike '%' || p_q || '%' or t.code ilike '%' || p_q || '%');
 $$;
 
@@ -496,7 +503,14 @@ begin
   select count(*) into v_total
     from public.transfers t
    where t.status <> 'deleted'
-     and (p_status is null or p_status = '' or t.status = p_status)
+     and (
+       p_status is null or p_status = ''
+       -- 'ready' 不是直接取列值：真正的"可用"要就绪、没过期、次数还没用完。
+       -- 与 transfer_stats 和 /api/file/:code 三处保持同一判定，改一处就得三处同步。
+       or (p_status = 'ready' and t.status = 'ready' and t.expires_at > now()
+           and t.download_count < t.max_downloads)
+       or (p_status <> 'ready' and t.status = p_status)
+     )
      and (v_q is null or t.file_name ilike '%' || v_q || '%' or t.code ilike '%' || v_q || '%');
 
   select coalesce(json_agg(x), '[]'::json) into v_items
@@ -507,7 +521,14 @@ begin
              t.passcode_hash, t.passcode_plain
         from public.transfers t
        where t.status <> 'deleted'
-         and (p_status is null or p_status = '' or t.status = p_status)
+         and (
+           p_status is null or p_status = ''
+           -- 'ready' 不是直接取列值：真正的"可用"要就绪、没过期、次数还没用完。
+           -- 与 transfer_stats 和 /api/file/:code 三处保持同一判定，改一处就得三处同步。
+           or (p_status = 'ready' and t.status = 'ready' and t.expires_at > now()
+               and t.download_count < t.max_downloads)
+           or (p_status <> 'ready' and t.status = p_status)
+         )
          and (v_q is null or t.file_name ilike '%' || v_q || '%' or t.code ilike '%' || v_q || '%')
        order by t.created_at desc
        limit v_size offset v_offset
