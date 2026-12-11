@@ -60,7 +60,7 @@ function pickFile(file) {
     return;
   }
   selectedFile = file;
-  // 文件信息直接长在上传框里，框体收缩成一行，页面高度不变
+  // 文件信息直接长在上传框里；框高和空状态一致，用一行更小的提示把空间填得不空
   dropZone.classList.add("has-file");
   preview.innerHTML = `
     <div class="file-row">
@@ -76,7 +76,8 @@ function pickFile(file) {
       <button class="icon-btn" id="clearFile" title="移除">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
-    </div>`;
+    </div>
+    <div class="file-hint">点击方框内任意位置可更换文件</div>`;
 
   $("#clearFile").addEventListener("click", (e) => {
     e.stopPropagation();
