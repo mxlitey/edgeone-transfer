@@ -41,10 +41,24 @@ export function methodNotAllowed(allowed) {
   });
 }
 
+// 分享链接必须是对方能打开的域名。运行时 request.url 里是平台回源域名
+// （形如 pages-pro-54-f7b4.pages-scf-gz-pro.qcloudteo.com），直接拿来拼链接
+// 等于把内部域名发给用户，所以先取边缘透传的原始 Host，最后才退回 request.url。
+const INTERNAL_HOST = /(^|\.)(qcloudteo\.com|qcloud\.com|edgeone\.site)$/i;
+
 export function originOf(request, configured) {
   if (configured) return configured;
   try {
-    return new URL(request.url).origin;
+    const url = new URL(request.url);
+    const forwardedHost = (request.headers.get("x-forwarded-host") || "").split(",")[0].trim();
+    const host = forwardedHost || (request.headers.get("host") || "").split(",")[0].trim();
+    const forwardedProto = (request.headers.get("x-forwarded-proto") || "").split(",")[0].trim();
+    const proto = forwardedProto || url.protocol.replace(":", "");
+
+    if (host && !INTERNAL_HOST.test(host)) {
+      return `${proto === "http" ? "http" : "https"}://${host}`;
+    }
+    return url.origin;
   } catch {
     return "";
   }
