@@ -13,7 +13,7 @@ const PIGGYBACK_SWEEP = 3;
 // 分配与写入都在库里完成，客户端唯一能做的是"再问一次"。
 const CODE_ATTEMPTS = 6;
 
-/** 内容指纹只接受 64 位十六进制，其余一律视为"没提供"（老客户端不传也能正常上传） */
+/** 内容指纹只接受 64 位十六进制 sha256；大小写与首尾空格在这里归一 */
 function normalizeHash(value) {
   const text = typeof value === "string" ? value.trim().toLowerCase() : "";
   return /^[a-f0-9]{64}$/.test(text) ? text : "";
@@ -53,6 +53,14 @@ export async function handle({ request, env, waitUntil }, options = {}) {
     return fail("下载次数需为 1-10 的整数");
   }
 
+  // 内容指纹必传。它不只是"去重的优化项"——没有它，这份内容就永远查不重，
+  // 秒传能不能发生变成了"调用方有没有实现哈希"，而不是"这份内容是不是已经在库里"。
+  // 所以这里不给兜底：算不出来就明确拒掉，让调用方去补，而不是静默退化成普通上传。
+  const contentHash = normalizeHash(body.contentHash);
+  if (!contentHash) {
+    return fail("缺少 contentHash：需要文件内容的 sha256，64 位小写十六进制");
+  }
+
   // 默认桶必须与网页完全一致（upload:<ip>），这样 MCP 匿名调用不会绕开网页配额，
   // 也不会另起一个桶导致"网页被限了、MCP 还能传"的口径分裂。
   const windowSeconds = options.windowSeconds ?? 600;
@@ -81,7 +89,7 @@ export async function handle({ request, env, waitUntil }, options = {}) {
     p_file_name: fileName,
     p_content_type: contentType,
     p_size_bytes: Math.round(size),
-    p_content_hash: normalizeHash(body.contentHash) || null,
+    p_content_hash: contentHash,
     p_passcode_hash: passcode ? hashCode(passcode, cfg.tokenSecret) : null,
     p_passcode_plain: passcode || null,
     p_max_downloads: maxDownloads,

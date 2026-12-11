@@ -192,8 +192,10 @@ submitBtn.addEventListener("click", async () => {
   }
   if (state === "finishing" || state === "hashing" || !selectedFile) return;
 
-  // 先算内容指纹：库里已有同一份内容时，整个上传都能省掉（秒传）。
-  // 算不出来（老浏览器、内存紧张）就给空串，服务端按普通上传处理。
+  // 先算内容指纹：服务端拿它查重，命中就整个跳过上传（秒传）。
+  // 算不出来不再退化成"哈希为空"——那样服务端一定会判成新文件，结果是
+  // 同一份内容被重复上传、重复占用空间，而用户以为"这网站不支持秒传"。
+  // 宁可在这里停下来说清原因，也不要静默降级。
   state = "hashing";
   submitBtn.disabled = true;
   submitBtn.textContent = "校验内容…";
@@ -201,7 +203,9 @@ submitBtn.addEventListener("click", async () => {
   try {
     contentHash = await fileHash(selectedFile);
   } catch {
-    contentHash = "";
+    resetButton();
+    toast("无法计算文件指纹，请换用新版浏览器或稍后重试", "error");
+    return;
   }
 
   state = "uploading";

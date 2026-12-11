@@ -147,7 +147,7 @@ edgeone-transfer/
 
 ### 关键契约
 
-**`POST /api/upload/init`** 返回 `{ code, blobKey, deduped, uploadUrl, expiresAt, uploadExpiresAt, maxDownloads, passcode, shareUrl }`。`deduped=true` 时 `uploadUrl` 为 `null`，客户端直接跳到结果页。请求体里 `passcode` 只接受布尔值——提取码由服务端生成，不接受自定义值。
+**`POST /api/upload/init`** 请求体必带 `contentHash`（文件 sha256，64 位小写十六进制；大小写与空格在服务端归一）。缺失或形状不对回 **400**，不降级——没有哈希就查不了重，秒传命中率会退化成"调用方有没有实现哈希"。返回 `{ code, blobKey, deduped, uploadUrl, expiresAt, uploadExpiresAt, maxDownloads, passcode, shareUrl }`。`deduped=true` 时 `uploadUrl` 为 `null`，客户端直接跳到结果页。请求体里 `passcode` 只接受布尔值——提取码由服务端生成，不接受自定义值。
 
 **`POST /api/download/:code`** 成功时是 `200` + 字节流，响应头带 `x-downloads-remaining`、`content-disposition`（`filename*=UTF-8''`）、`cache-control: no-store`。失败一律 JSON：
 
@@ -262,6 +262,10 @@ PostgREST 每次调用 = 一次 HTTPS 往返，边缘到库跨区域，延迟随
 ## 10. 不变量与平台陷阱
 
 **「能不能下载」只有一个定义。** 库端 `transfer_usable`，JS 端 `isUsable` 镜像。历史上这段条件被内联过四份，导致过"统计说 0、筛选说 1、徽章说可用"三处互相矛盾。新增任何需要判断可用性的地方，调它们，不要重写条件。
+
+**秒传命中要同时满足三件事**：`content_hash` 相同、`size_bytes` 相同、那行 `files` 的 `expires_at > now()`。命中时记录直接写成 `ready`，不签发上传地址、不需要 PUT、也不需要 confirm——这是唯一能把整条上传链路省掉的路径。`contentHash` 因此在接口层是必传参数；缺了它，这份内容永远不会被查到。
+
+**秒传信任调用方给的哈希。** 服务端不重算——重算意味着把整个对象读进函数，等于把"字节直传"的意义抹掉。所以哈希是**声明**而不是**验证**：调用方算错或造假，会让后来上传同一内容的人拿到错误字节。自建单租户场景可接受，公开多租户部署时这是必须补的一环。
 
 **推送前必须 `npm run check`。** 它跑的是 `edgeone makers generate-routes`，会校验套餐约束。`edgeone validate` 只查 JSON 结构，**不查套餐限制**——拿它当构建预演会漏掉真正的拦截点。
 

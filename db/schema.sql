@@ -320,22 +320,19 @@ as $$
   );
 $$;
 
--- ============================================================
--- 一次往返完成整段业务
---
--- 为什么把这些搬进库：PostgREST 的每次调用都是一次 HTTPS 往返，
--- 而边缘函数到库隔着区域，往返延迟会随调用次数线性叠加。
--- 把"读—判—写"压进一个函数，接口侧就只剩一次网络等待。
---
--- 唯一的边界是 Blob：签发上传地址、确认对象存在、删除对象这三件
--- 数据库做不到，所以它们仍留在函数侧，也就决定了 upload_confirm /
--- release_transfer 这类接口压不到 1 次。
--- ============================================================
+-- 以下函数把"读—判—写"压进一次往返，理由见 PROJECT_MAP.md「往返账本」。
 
 -- ------------------------------------------------------------
 -- 上传：限流 → 内容去重 → 登记文件 → 建分享记录
--- 返回 { ok, code, blob_key, file_id, deduped }
--- deduped=true 时不需要再签发上传地址，客户端可直接用分享短码。
+-- deduped=true 时不必再签发上传地址，客户端直接用分享短码。
+--
+-- 秒传命中要四个条件同时成立：指纹相同、大小相同、没过保留期，
+-- 且那行字节已有 ready 记录在引用。最后一条排除"另一条上传还在半路上"
+-- 的文件行——本函数先建 files 行再等 PUT，这中间命中它会得到一条
+-- 打开就是坏的 ready 链接。存在性按 blob_key 查（有索引），file_id 没有索引。
+--
+-- 并发由唯一索引裁决后手，后手读回对方那行，但仍要看它有没有 ready 记录；
+-- 不算秒传也行：沿用同一个 blob_key，同样的字节 PUT 到同一个键，内容一致。
 -- ------------------------------------------------------------
 create or replace function public.begin_upload(
   p_code text,
@@ -376,11 +373,17 @@ begin
     end if;
   end if;
 
-  -- 内容指纹 + 大小都一致才算同一份文件：命中就复用已有 Blob，直接 ready
+  -- 四条件见头注释；存在性按 blob_key 查（有索引），不用 file_id（没有索引）
   if v_hash is not null then
     select * into v_file
-      from public.files
-     where content_hash = v_hash and size_bytes = p_size_bytes and expires_at > now()
+      from public.files f
+     where f.content_hash = v_hash
+       and f.size_bytes = p_size_bytes
+       and f.expires_at > now()
+       and exists (
+         select 1 from public.transfers t
+          where t.blob_key = f.blob_key and t.status = 'ready'
+       )
      limit 1;
     v_dedup := v_file.id is not null;
   end if;
@@ -390,16 +393,19 @@ begin
       insert into public.files (blob_key, content_hash, content_type, size_bytes, expires_at, uploader_ip)
       values (p_blob_key, v_hash, p_content_type, p_size_bytes, v_ttl, p_uploader_ip)
       returning * into v_file;
-    exception when unique_violation then
-      -- 并发下两个请求可能同时判定"未命中"再同时插入，唯一索引裁决后手；
-      -- 此时对方那行已经存在，读回来复用即可（这就是秒传）。
-      select * into v_file
-        from public.files
-       where blob_key = p_blob_key
-          or (v_hash is not null and content_hash = v_hash and size_bytes = p_size_bytes)
-       limit 1;
-      v_dedup := v_file.id is not null;
-    end;
+      exception when unique_violation then
+        -- 并发兜底：唯一索引裁决后手，读回对方那行；算不算秒传仍看有没有
+        -- ready 记录（理由见头注释）
+        select * into v_file
+          from public.files
+         where blob_key = p_blob_key
+            or (v_hash is not null and content_hash = v_hash and size_bytes = p_size_bytes)
+         limit 1;
+        select exists (
+          select 1 from public.transfers t
+           where t.blob_key = v_file.blob_key and t.status = 'ready'
+        ) into v_dedup;
+      end;
   end if;
 
   if v_file.id is null then

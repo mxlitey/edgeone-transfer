@@ -57,7 +57,7 @@ MCP 端点就部署在站点自身：`POST /api/mcp`，遵循 MCP Streamable HTT
 
 | 工具 | 参数 | 权限 | 行为 |
 |---|---|---|---|
-| `create_upload_link` | `fileName`、`size`（必填）、`contentType`、`maxDownloads`、`passcode` | 匿名可用 | 校验元数据并签发预签名 `uploadUrl`，15 分钟有效 |
+| `create_upload_link` | `fileName`、`size`、`contentHash`（均必填）、`contentType`、`maxDownloads`、`passcode` | 匿名可用 | 校验元数据并签发预签名 `uploadUrl`，15 分钟有效；命中相同内容则不必上传 |
 | `confirm_upload` | `code`、`size` | 匿名可用 | 确认 Blob 中确实存在该对象，状态转 `ready`，返回 `shareUrl` |
 | `get_transfer` | `code` | 匿名可用 | 查询剩余次数、到期时间、是否就绪 |
 | `list_transfers` | `page`、`pageSize`、`status`、`q` | **需 Key** | 分页浏览，可按状态筛选或按文件名/短码搜索 |
@@ -65,9 +65,12 @@ MCP 端点就部署在站点自身：`POST /api/mcp`，遵循 MCP Streamable HTT
 
 ### 上传流程
 
-1. `create_upload_link` → 拿到 `uploadUrl` 与 `code`
-2. 调用方向 `uploadUrl` 发 **PUT**，`Content-Type` 必须与签发时传入的完全一致，否则 403
-3. `confirm_upload(code, size)` → 返回 `shareUrl`
+1. 先算 sha256：`sha256sum "$FILE"` / `shasum -a 256 "$FILE"` / `openssl dgst -sha256 "$FILE"`
+2. `create_upload_link(fileName, size, contentHash)` → 拿到 `uploadUrl` 与 `code`
+3. 调用方向 `uploadUrl` 发 **PUT**，`Content-Type` 必须与签发时传入的完全一致，否则 403
+4. `confirm_upload(code, size)` → 返回 `shareUrl`
+
+`contentHash` 必传：它决定这次上传能不能命中已有内容。命中时 `uploadUrl` 为 `null`、`deduped` 为 `true`，第 3、4 步都跳过。
 
 文件字节从调用方直入 Blob，**从不经过函数**。因此上限是 Blob 单值 25MB，与 Cloud Functions 的 6MB 请求体限制无关。
 
@@ -109,10 +112,11 @@ MCP 工具只能返回文本，模型自己发不出 HTTP PUT。曾经保留过"
 BASE=https://xxx.edgeone.site
 FILE=./report.pdf
 SIZE=$(wc -c < "$FILE")
+HASH=$(sha256sum "$FILE" | cut -d' ' -f1)
 
 INIT=$(curl -s -X POST "$BASE/api/upload/init" \
   -H "content-type: application/json" \
-  -d "{\"fileName\":\"report.pdf\",\"contentType\":\"application/pdf\",\"size\":$SIZE}")
+  -d "{\"fileName\":\"report.pdf\",\"contentType\":\"application/pdf\",\"size\":$SIZE,\"contentHash\":\"$HASH\"}")
 
 CODE=$(echo "$INIT" | jq -r .code)
 URL=$(echo "$INIT"  | jq -r .uploadUrl)
@@ -143,7 +147,7 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 
 ### 内容去重（秒传）
 
-`init` 可以额外带一个 `contentHash`（文件内容的 sha256，小写十六进制）。命中已有对象时响应里是 `"deduped": true`、`"uploadUrl": null`，**此时不要再发 PUT，也不需要 confirm**——记录已经是 `ready`，`shareUrl` 直接可用：
+`init` 必须带一个 `contentHash`（文件内容的 sha256，64 位小写十六进制）。命中已有对象时响应里是 `"deduped": true`、`"uploadUrl": null`，**此时不要再发 PUT，也不需要 confirm**——记录已经是 `ready`，`shareUrl` 直接可用：
 
 ```json
 { "code": "K7mR2xP", "deduped": true, "uploadUrl": null, "shareUrl": "https://.../d/K7mR2xP" }
@@ -151,7 +155,7 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 
 命中条件同时要求：哈希相同、字节数相同、且那行文件记录未过保留期。文件信息存在独立的 `files` 表里（`blob_key`、`content_hash`、`content_type`、`size_bytes`、`created_at`、`expires_at`），`transfers` 通过 `file_id` 引用它——**存储里只保留一份字节，元信息也只有一份**。每条分享记录仍各自持有短码、提取码、下载次数和过期时间；删掉其中一条不影响其它记录，只有当最后一条引用消失时才真正删除对象与文件行。
 
-不传或格式不合法就按普通上传处理，不会报错。
+缺失或格式不合法（不是 64 位小写十六进制）一律 **400**，不降级成普通上传——没有哈希就查不了重，秒传能不能发生会变成"调用方有没有实现哈希"，而不是"这份内容是否已在库里"。
 
 **脚本使用须知：**
 
@@ -200,7 +204,7 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 | `POST /api/download/:code` | 1 | `request_download()` |
 | `GET /api/file/:code` | 1 | 单条 `select` |
 | `GET /api/admin/files` | 1 | `admin_transfers_page()`：当页 + 总数 + 统计 |
-| `PATCH /api/admin/files/:id` | 1 | `patch_transfer()`：改字段 + 推文件保留期 |
+| `PATCH /api/admin/files/:id` | 1 | `patch_transfer()`：改字段 + 回读 |
 | `DELETE /api/admin/files/:id` | 3 | 读记录 → `transfer_shared()` → 删对象 → `drop_transfer()` |
 | `POST /api/upload/abort` | 3 | 同上 |
 | `POST /api/admin/login` | 1 | `hit_rate_limit()` |

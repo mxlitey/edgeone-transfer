@@ -16,12 +16,18 @@ export const TOOLS = [
   {
     name: "create_upload_link",
     description:
-      "签发一个预签名上传地址（15 分钟内有效），适用于调用方自己能发 HTTP PUT 的场景——大文件请优先用这条。流程：调用本工具拿 uploadUrl → 用 PUT 上传文件字节（Content-Type 必须与返回的 contentType 一致）→ 调 confirm_upload 完成。单文件上限 25MB。",
+      "签发一个预签名上传地址（15 分钟内有效），适用于调用方自己能发 HTTP PUT 的场景——大文件请优先用这条。contentHash（文件 sha256）必传：云端已有相同内容时会跳过整个上传，返回 deduped=true 且 uploadUrl 为 null。流程：调用本工具拿 uploadUrl → 用 PUT 上传文件字节（Content-Type 必须与返回的 contentType 一致）→ 调 confirm_upload 完成。单文件上限 25MB。",
     inputSchema: {
       type: "object",
       properties: {
         fileName: { type: "string", description: "下载时显示的文件名，建议带扩展名" },
         size: { type: "integer", minimum: 1, description: "文件字节数，用于服务端预校验" },
+        contentHash: {
+          type: "string",
+          pattern: "^[a-f0-9]{64}$",
+          description:
+            "文件内容的 sha256（64 位小写十六进制），必传。库里已有同一份内容时会整个跳过上传（秒传）：返回 deduped=true 且 uploadUrl 为 null，此时不必再 PUT，直接使用返回的 shareUrl。计算方式：sha256sum <文件> / shasum -a 256 <文件> / openssl dgst -sha256 <文件>",
+        },
         contentType: {
           type: "string",
           description: "MIME 类型；必须与后续 PUT 的 Content-Type 完全一致，否则 403",
@@ -38,7 +44,7 @@ export const TOOLS = [
             "是否需要提取码：true 时由服务端生成 4 位小写字母/数字（不含 0 o 1 l，避免看错），随返回值的 passcode 字段给出（仅此一次，不落库明文）",
         },
       },
-      required: ["fileName", "size"],
+      required: ["fileName", "size", "contentHash"],
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
   },
@@ -146,10 +152,20 @@ async function createUploadLink(args, ctx) {
   const size = Number(args.size);
   if (!Number.isFinite(size) || size <= 0) throw new Error("size 必须为文件字节数（正整数）");
 
+  // 在这里就挡掉空哈希，别等 init 回 400：MCP 的错误信息只有调用方看得到，
+  // 越早说清"缺什么、怎么算"越省事。
+  const contentHash = String(args.contentHash || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(contentHash)) {
+    throw new Error(
+      "contentHash 必须是文件内容的 sha256（64 位小写十六进制）。可用 sha256sum / shasum -a 256 / openssl dgst -sha256 计算",
+    );
+  }
+
   const synthetic = synthesizeRequest(request, {
     fileName,
     contentType: args.contentType || "application/octet-stream",
     size,
+    contentHash,
     passcode: args.passcode === true,
     maxDownloads: args.maxDownloads ?? 2,
   });

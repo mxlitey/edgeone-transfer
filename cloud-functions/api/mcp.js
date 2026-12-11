@@ -15,7 +15,7 @@ const SUPPORTED_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18"];
 const LATEST_VERSION = "2025-06-18";
 const SERVER_INFO = { name: "edgeone-transfer", version: "1.0.0" };
 const INSTRUCTIONS =
-  "临时文件中转服务。上传流程：调 create_upload_link 拿预签名地址 → 用 PUT 上传文件字节（Content-Type 必须与返回的一致）→ 调 confirm_upload 完成。单文件上限 25MB，有效期固定 24 小时，分享链接形如 <站点>/d/<code>。提取码由服务端生成 4 位小写字母或数字，可在 create_upload_link 传 passcode: true 开启，明文只在返回值里出现一次。未携带 API Key 时，上传配额与网页共用（每 IP 10 次 / 10 分钟），且不提供列表与删除工具；携带 X-API-Key 后不再限流并可用全部工具。删除不可恢复。文件字节不经过本接口，调用方需具备发 HTTP 请求的能力。";
+  "临时文件中转服务。上传流程：先算文件的 sha256（sha256sum / shasum -a 256 / openssl dgst -sha256），调 create_upload_link 时作为 contentHash 一并传入 → 拿预签名地址 → 用 PUT 上传文件字节（Content-Type 必须与返回的一致）→ 调 confirm_upload 完成。contentHash 必传：云端已有相同内容时返回 deduped=true 且 uploadUrl 为 null，此时无需上传，直接用 shareUrl。单文件上限 25MB，有效期固定 24 小时，分享链接形如 <站点>/d/<code>。提取码由服务端生成 4 位小写字母或数字，可在 create_upload_link 传 passcode: true 开启，明文只在返回值里出现一次。未携带 API Key 时，上传配额与网页共用（每 IP 10 次 / 10 分钟），且不提供列表与删除工具；携带 X-API-Key 后不再限流并可用全部工具。删除不可恢复。文件字节不经过本接口，调用方需具备发 HTTP 请求的能力。";
 
 export async function onRequest({ request, env }) {
   // 无状态模式没有服务端推送流，也没有会话可删
