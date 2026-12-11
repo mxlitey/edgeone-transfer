@@ -38,10 +38,14 @@ h1,h2,h3,p{margin:0}
 .drop-title{font-size:14.5px;font-weight:550}
 .drop-sub{font-size:12.5px;color:var(--faint);margin-top:4px}
 /* 选中的文件放进框内：框高固定不变（和空状态一致），再留两行提示，字号与空状态同一套 */
-.drop.has-file{padding:32px 24px}
+/* 底部不再留 padding：提示要居中在「文件行底边 → 框底边」之间，留了内边距就会整体偏上 */
+.drop.has-file{padding:32px 24px 0}
 .drop.has-file .drop-hint{display:none}
-.drop #filePreview{width:100%;display:flex;flex-direction:column;align-items:center;gap:8px}
+.drop #filePreview{width:100%;display:flex;flex-direction:column}
+.drop.has-file #filePreview{flex:1;min-height:0}
 .drop.has-file .file-row{margin-top:0;border:0;background:transparent;padding:4px 2px;width:100%}
+/* 提示在「文件行底边 → 框底边」这段空白里垂直居中，避免全堆在最上面 */
+.drop.has-file .file-hint{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center}
 .drop .file-ic{width:44px;height:44px;border-radius:11px}
 .drop .file-ic svg{margin-bottom:0}
 .drop .file-name{font-size:14.5px}
