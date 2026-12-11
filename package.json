@@ -12,7 +12,8 @@
     "dev": "edgeone makers dev",
     "deploy": "edgeone makers deploy",
     "db:split": "node db/split.mjs",
-    "db:check": "node db/split.mjs --check"
+    "db:check": "node db/split.mjs --check",
+    "check": "edgeone makers generate-routes"
   },
   "dependencies": {
     "@edgeone/makers-pg": "latest",
