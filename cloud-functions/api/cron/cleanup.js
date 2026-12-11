@@ -31,7 +31,7 @@ export async function onRequest({ request, env }) {
   // 批量删除函数没建：过期记录一条都没清，这是配置错误，不能报 ok
   if (sweep.missing) {
     console.error(
-      "[cron] 缺少数据库函数 transfer_shared_many / drop_transfers，请执行 db/schema.sql",
+      "[cron] 缺少数据库函数 expire_transfers / drop_transfers，请执行 db/schema.sql",
     );
     return json({ ok: false, error: "清理函数缺失，请执行 db/schema.sql", ...sweep }, 503);
   }
