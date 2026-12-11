@@ -153,7 +153,7 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 { "code": "K7mR2xP", "deduped": true, "uploadUrl": null, "shareUrl": "https://.../d/K7mR2xP" }
 ```
 
-命中条件同时要求：哈希相同、字节数相同、且那行文件记录未过保留期。文件信息存在独立的 `files` 表里（`blob_key`、`content_hash`、`content_type`、`size_bytes`、`created_at`、`expires_at`），`transfers` 通过 `file_id` 引用它——**存储里只保留一份字节，元信息也只有一份**。每条分享记录仍各自持有短码、提取码、下载次数和过期时间；删掉其中一条不影响其它记录，只有当最后一条引用消失时才真正删除对象与文件行。
+命中条件同时要求：哈希相同、字节数相同、那行文件记录未过保留期，**且这份字节确实已经落地**（同内容的另一条上传若还在 PUT 中途，不会被当成命中——否则返回的 `shareUrl` 打开就是 404）。文件信息存在独立的 `files` 表里（`blob_key`、`content_hash`、`content_type`、`size_bytes`、`created_at`、`expires_at`），`transfers` 通过 `file_id` 引用它——**存储里只保留一份字节，元信息也只有一份**。每条分享记录仍各自持有短码、提取码、下载次数和过期时间；删掉其中一条不影响其它记录，只有当最后一条引用消失时才真正删除对象与文件行。
 
 缺失或格式不合法（不是 64 位小写十六进制）一律 **400**，不降级成普通上传——没有哈希就查不了重，秒传能不能发生会变成"调用方有没有实现哈希"，而不是"这份内容是否已在库里"。
 
