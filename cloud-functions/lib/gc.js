@@ -1,4 +1,5 @@
 import { getBlobStore } from "./blob.js";
+import { dropFileRow, sweepOrphanFiles } from "./files.js";
 
 // 每轮处理的条数，避免单次函数执行被大批量删除拖过 maxDuration
 const BATCH = 300;
@@ -41,6 +42,10 @@ export async function removeTransfer(db, store, row) {
 
   const { error } = await db.from("transfers").delete().eq("id", row.id);
   if (error) return { removed: false, reason: error.message };
+
+  // 最后一个引用消失时，文件信息行也一并清掉（对象已在上面删过了）
+  if (!shared && row.blob_key) await dropFileRow(db, row.blob_key);
+
   return { removed: true, shared };
 }
 
@@ -151,14 +156,18 @@ export async function sweepOrphans(db, store, { prefix = "files/", maxPages = 20
 export async function runFullSweep(db, store, pendingTtlSeconds) {
   const expired = await sweepExpired(db, store);
   const pending = await sweepPending(db, store, pendingTtlSeconds);
+  // 记录清完之后再对账文件行：没有引用者、且过了保留期的文件才删
+  const files = await sweepOrphanFiles(db, store);
   const orphans = await sweepOrphans(db, store);
 
   return {
     expired,
     pending,
+    files,
     orphans,
     removed: expired.removed + pending.removed,
-    freedObjects: expired.removed + pending.removed + (orphans.deleted || 0),
+    freedObjects:
+      expired.removed + pending.removed + (files.removed || 0) + (orphans.deleted || 0),
   };
 }
 

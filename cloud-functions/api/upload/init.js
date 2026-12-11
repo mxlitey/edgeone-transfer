@@ -1,9 +1,9 @@
-import { randomUUID } from "node:crypto";
 import { getDb } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
 import { getConfig } from "../../lib/config.js";
 import { hashCode, randomPasscode } from "../../lib/security.js";
 import { allocateCode } from "../../lib/code.js";
+import { createFile, findReusableFile, newBlobKey, touchFileExpiry } from "../../lib/files.js";
 import { json, fail, readJson, getIp, methodNotAllowed, originOf } from "../../lib/http.js";
 import { hitRateLimit } from "../../lib/rate.js";
 import { sweepPending } from "../../lib/gc.js";
@@ -20,7 +20,7 @@ function normalizeHash(value) {
 /**
  * 写记录，并在老库缺列时自动降级。
  *
- * 线上的表可能还没跑新版 schema.sql（没有 passcode_plain / content_hash），
+ * 线上的表可能还没跑迁移脚本（没有 passcode_plain / file_id），
  * 这时数据库会点名是哪一列不存在。上传不该因为少一列就失败：
  * 去掉那一列再写一次，功能退化成"没有这个增强"而已。
  */
@@ -31,7 +31,7 @@ async function insertRow(db, row) {
     if (!error) return null;
 
     const message = String(error.message || "");
-    const missing = ["passcode_plain", "content_hash"].filter(
+    const missing = ["passcode_plain", "file_id"].filter(
       (column) => Object.hasOwn(payload, column) && message.includes(column),
     );
     if (missing.length === 0) return error;
@@ -97,7 +97,6 @@ export async function handle({ request, env, waitUntil }, options = {}) {
   );
   const code = await allocateCode(db);
 
-  const blobKey = `files/${randomUUID()}`;
   const expiresAt = new Date(Date.now() + cfg.ttlSeconds * 1000).toISOString();
   const uploadExpiresAt = new Date(Date.now() + cfg.uploadUrlTtlSeconds * 1000).toISOString();
 
@@ -106,39 +105,44 @@ export async function handle({ request, env, waitUntil }, options = {}) {
   const passcode = needsPasscode ? randomPasscode() : "";
 
   // 内容指纹：只认 64 位十六进制，其它一律当作"调用方没提供"。
-  // 有了它就能判断这份内容库里是不是已经有一份，从而连字节都不用再传。
   const contentHash = normalizeHash(body.contentHash);
   const sizeBytes = Math.round(size);
 
-  // 命中条件全部卡死：内容、字节数、状态可用、未过期。
-  // 只比哈希不比大小，理论上撞库的概率可以忽略，但成本几乎为零，不省这一步。
-  let reusedKey = "";
-  if (contentHash) {
-    const { data: twins, error: twinError } = await db
-      .from("transfers")
-      .select("blob_key")
-      .eq("content_hash", contentHash)
-      .eq("size_bytes", sizeBytes)
-      .eq("status", "ready")
-      .gt("expires_at", new Date().toISOString())
-      .limit(1);
-    // 老库还没有 content_hash 列时这里会报错，按"没有可复用的"继续，不影响正常上传
-    if (!twinError && twins && twins.length) reusedKey = twins[0].blob_key || "";
-  }
+  // 文件元信息单独一张表：一个 Blob 一行，多条分享引用它。
+  // 表还没建（迁移没跑）时这几个调用都返回 null，下面自动退回单表的老结构。
+  let file = contentHash ? await findReusableFile(db, contentHash, sizeBytes) : null;
+  const deduped = Boolean(file);
 
-  if (reusedKey) {
+  let blobKey = file?.blob_key || "";
+  if (!blobKey) {
+    blobKey = newBlobKey();
+    file = await createFile(db, {
+      blobKey,
+      contentHash,
+      contentType,
+      sizeBytes,
+      expiresAt,
+      ip,
+    });
+  }
+  const fileId = file?.id || null;
+
+  // 无论复用还是新建，都要让文件保留期覆盖这条分享的到期时间
+  await touchFileExpiry(db, fileId, expiresAt);
+
+  if (deduped) {
     // 秒传：新记录直接指向已有的 Blob，状态就是 ready，不需要再走 PUT + confirm。
     // 存储里只有一份字节，而每条记录各自持有自己的短码、提取码、次数和有效期。
     const dedupedRow = {
       code,
-      blob_key: reusedKey,
+      file_id: fileId,
+      blob_key: blobKey,
       file_name: fileName,
       content_type: contentType,
       size_bytes: sizeBytes,
       status: "ready",
       passcode_hash: passcode ? hashCode(passcode, cfg.tokenSecret) : null,
       passcode_plain: passcode || null,
-      content_hash: contentHash,
       max_downloads: maxDownloads,
       expires_at: expiresAt,
       uploader_ip: ip,
@@ -149,7 +153,7 @@ export async function handle({ request, env, waitUntil }, options = {}) {
       else await sweepTask;
       return json({
         code,
-        blobKey: reusedKey,
+        blobKey,
         deduped: true,
         uploadUrl: null,
         expiresAt,
@@ -164,6 +168,7 @@ export async function handle({ request, env, waitUntil }, options = {}) {
 
   const row = {
     code,
+    file_id: fileId,
     blob_key: blobKey,
     file_name: fileName,
     content_type: contentType,
@@ -171,7 +176,6 @@ export async function handle({ request, env, waitUntil }, options = {}) {
     status: "pending",
     passcode_hash: passcode ? hashCode(passcode, cfg.tokenSecret) : null,
     passcode_plain: passcode || null,
-    content_hash: contentHash || null,
     max_downloads: maxDownloads,
     expires_at: expiresAt,
     uploader_ip: ip,

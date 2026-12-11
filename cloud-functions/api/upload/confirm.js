@@ -3,6 +3,7 @@ import { getBlobStore } from "../../lib/blob.js";
 import { getConfig } from "../../lib/config.js";
 import { json, fail, readJson, methodNotAllowed, originOf } from "../../lib/http.js";
 import { removeTransfer } from "../../lib/gc.js";
+import { touchFileExpiry } from "../../lib/files.js";
 
 export async function onRequest(ctx) {
   const { request } = ctx;
@@ -58,6 +59,9 @@ export async function handle({ request, env }) {
     .update({ status: "ready", size_bytes: Math.round(size) })
     .eq("id", row.id);
   if (updateError) return fail(updateError.message, 500);
+
+  // 文件行的保留期必须覆盖这条分享，否则分享还在、字节可能先被回收
+  await touchFileExpiry(db, row.file_id, row.expires_at);
 
   return json({
     ok: true,

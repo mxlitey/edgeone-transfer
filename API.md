@@ -149,7 +149,7 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 { "code": "K7mR2xP", "deduped": true, "uploadUrl": null, "shareUrl": "https://.../d/K7mR2xP" }
 ```
 
-命中条件同时要求：哈希相同、字节数相同、原记录 `status = ready` 且未过期。存储里只保留一份字节，而每条记录各自持有自己的短码、提取码、下载次数和有效期——**删掉其中一条不会影响其它记录**，只有当最后一条引用消失时才真正删除对象。
+命中条件同时要求：哈希相同、字节数相同、且那行文件记录未过保留期。文件信息存在独立的 `files` 表里（`blob_key`、`content_hash`、`content_type`、`size_bytes`、`created_at`、`expires_at`），`transfers` 通过 `file_id` 引用它——**存储里只保留一份字节，元信息也只有一份**。每条分享记录仍各自持有短码、提取码、下载次数和过期时间；删掉其中一条不影响其它记录，只有当最后一条引用消失时才真正删除对象与文件行。
 
 不传或格式不合法就按普通上传处理，不会报错。
 

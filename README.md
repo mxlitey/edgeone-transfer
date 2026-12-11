@@ -17,7 +17,7 @@
 - **下载次数 1–10 次**（默认 2）— 由 PostgreSQL 原子扣减，并发下不会超发
 - **提取码可选（默认开启）** — 服务端生成 4 位小写字母/数字（不含易混淆的 `0 o 1 l`），SHA-256 + pepper 存储；明文另存一份供管理员回看，不进 URL
 - **有效期固定 24 小时** — 到期后链接自动失效，存储由定时任务回收
-- **同内容只存一份** — 上传前在浏览器里算 sha256，命中已有对象就直接复用、跳过上传；多条记录共用一个对象，最后一个引用消失才真正删除
+- **同内容只存一份** — 文件信息单独成表（`files`：指纹、类型、大小、上传/到期时间），分享记录用 `file_id` 引用它。上传前在浏览器算 sha256，命中已有文件就直接复用、跳过上传；最后一个引用消失才真正删除
 - **内置限流** — 网页与匿名 MCP 共用 10 次/10 分钟/IP；持 API Key 的 MCP 调用不限流
 - **下载中断退还次数** — 字节没送完就把这次名额退回，不让人白扣一次
 - **管理后台** — 查看全部文件、调整次数上限、延期一天、停用/启用、删除
@@ -61,7 +61,14 @@ npx edgeone makers dev
 
 绑定后会注入 `MY_PG_URL` 与 `MY_PG_SECRET_KEY`，无需手动填写。
 
-`schema.sql` 是幂等的（`create table if not exists` + `create or replace function`），所以**已有部署升级时也要再执行一次**：`refund_download` 就是新增在这个脚本里的。
+`schema.sql` 是幂等的（`create table if not exists` + `create or replace function` + 回填前先判断），所以**已有部署升级时也要再执行一次**。它会：
+
+- 建/补 `files`（一个 Blob 一行：`blob_key`、`content_hash`、`content_type`、`size_bytes`、`created_at`、`expires_at`）
+- 建/补 `transfers.file_id` 外键，并把存量记录按 `blob_key` 归并回填到 `files`
+- 补 `passcode_plain` 列（提取码明文，仅管理端可见）
+- 重建 `transfer_stats()`：条数按分享记录算，占用空间按不同文件算
+
+代码对"迁移没跑"是容错的：缺列/缺表时会自动退回旧结构，上传不受影响，只是没有秒传、后台看不到提取码。
 
 ### 2. 配置环境变量
 

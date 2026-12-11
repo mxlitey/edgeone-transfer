@@ -1,6 +1,7 @@
 import { getDb } from "../../../lib/db.js";
 import { getBlobStore } from "../../../lib/blob.js";
 import { removeTransfer } from "../../../lib/gc.js";
+import { touchFileExpiry } from "../../../lib/files.js";
 import { requireAdmin } from "../../../lib/security.js";
 import { json, fail, readJson, methodNotAllowed } from "../../../lib/http.js";
 
@@ -81,6 +82,9 @@ async function updateFile({ request, env, id }) {
     .maybeSingle();
   if (error) return fail(error.message, 500);
   if (!data) return fail("记录不存在", 404);
+
+  // 延期后文件行的保留期要跟着往后走，否则分享还在、对象可能先被回收
+  if (patch.expires_at) await touchFileExpiry(db, data.file_id, patch.expires_at);
 
   const { passcode_hash: _omit, ...rest } = data;
   return json({
