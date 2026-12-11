@@ -1,7 +1,7 @@
 import { getDb } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
 import { getConfig } from "../../lib/config.js";
-import { json, fail, readJson, getIp, methodNotAllowed, originOf } from "../../lib/http.js";
+import { json, fail, readJson, methodNotAllowed, originOf } from "../../lib/http.js";
 import { removeTransfer } from "../../lib/gc.js";
 
 export async function onRequest(ctx) {
@@ -10,10 +10,9 @@ export async function onRequest(ctx) {
   return handle(ctx);
 }
 
-export async function handle({ request, env }, options = {}) {
+export async function handle({ request, env }) {
   const cfg = getConfig(env);
   const db = getDb(env);
-  const ip = getIp(request);
   const body = await readJson(request);
   const code = typeof body.code === "string" ? body.code.trim() : "";
 
@@ -26,10 +25,10 @@ export async function handle({ request, env }, options = {}) {
     .maybeSingle();
   if (error) return fail(error.message, 500);
   if (!row) return fail("找不到上传记录", 404);
-  // API Key 已鉴权时不再校验来源 IP（服务端出口 IP 可能漂移）
-  if (!options.skipIpCheck && row.uploader_ip && row.uploader_ip !== ip) {
-    return fail("无权确认该上传", 403);
-  }
+  // 不再用上传者 IP 做硬校验：手机切基站、双栈网络、代理出口都会让同一个人的
+  // init 与 confirm 来自不同 IP，一旦判错，用户看到的是"文件传完了但永远准备中"。
+  // 短码是 init 响应里才发的，猜到它本身就不容易，这里以短码为准。
+  // API Key 已鉴权时同理，不再比对来源 IP。
   if (row.status === "ready") {
     return json({ ok: true, code, already: true, shareUrl: `${originOf(request, cfg.baseUrl)}/d/${row.code}` });
   }

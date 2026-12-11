@@ -23,17 +23,18 @@ export async function listTransfers(db, { page = 1, pageSize = 10, status = "", 
   const from = (page - 1) * pageSize;
 
   if (!keyword) {
-    let query = db.from("transfers").select("*", { count: "exact" });
+    // select 的 count 选项这个客户端不认（返回的 total 恒为 0），
+    // 所以这里也走"取全量再切页"。记录只活 24 小时，量级可控。
+    let query = db.from("transfers").select("*");
     if (status) query = query.eq("status", status);
 
-    const { data, count, error } = await query
-      .order("created_at", { ascending: false })
-      .range(from, from + pageSize - 1);
+    const { data, error } = await query.order("created_at", { ascending: false });
     if (error) throw new Error(error.message);
 
+    const rows = data || [];
     return {
-      items: (data || []).map(toPublicRow),
-      total: count ?? 0,
+      items: rows.slice(from, from + pageSize).map(toPublicRow),
+      total: rows.length,
       page,
       pageSize,
     };

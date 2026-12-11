@@ -179,12 +179,8 @@ async function confirmUploadTool(args, ctx) {
   if (!Number.isFinite(size) || size <= 0) throw new Error("size 必须为文件字节数（正整数）");
 
   const synthetic = synthesizeRequest(request, { code, size });
-  // 持 Key 时来源 IP 不作为确认条件（服务端出口 IP 可能漂移）；
-  // 匿名调用保留 IP 校验——与网页一致，防止替别人确认上传。
-  const response = await confirmUploadIntent(
-    { request: synthetic, env },
-    ctx.keyed ? { skipIpCheck: true } : {},
-  );
+  // 确认只认短码：网页端与 MCP 走同一套逻辑，不再比来源 IP（详见 confirm.js 说明）。
+  const response = await confirmUploadIntent({ request: synthetic, env });
 
   const data = await response.json();
   if (!response.ok) throw new Error(data?.error || `确认失败（HTTP ${response.status}）`);

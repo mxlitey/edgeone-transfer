@@ -134,6 +134,23 @@ function putWithProgress(url, file, contentType, onProgress) {
 
 // 通知服务端回收这次未完成的上传：删 Blob 对象与 pending 记录。
 // 失败也不打扰用户——cron 兜底，但别让"清理失败"变成用户眼里的上传失败。
+// 对象刚落地时，confirm 那边的可见性检查可能还读不到，重试几次比让用户重传划算
+async function confirmWithRetry(code, size, attempts = 3) {
+  let lastError = null;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await api("/api/upload/confirm", { method: "POST", body: { code, size } });
+    } catch (error) {
+      lastError = error;
+      // 409 是"尚未就绪"、无 status 是网络错误，这两种值得再试一次；
+      // 其余 4xx（403/404/413）重试也是同样的结果
+      if (error.status && error.status !== 409 && error.status < 500) break;
+      await new Promise((resolve) => setTimeout(resolve, 700 * (i + 1)));
+    }
+  }
+  throw lastError || new Error("校验失败");
+}
+
 async function releaseUpload(code) {
   if (!code) return;
   try {
@@ -190,10 +207,7 @@ submitBtn.addEventListener("click", async () => {
     submitBtn.disabled = true;
     submitBtn.textContent = "校验中…";
 
-    const done = await api("/api/upload/confirm", {
-      method: "POST",
-      body: { code, size: selectedFile.size },
-    });
+    const done = await confirmWithRetry(code, selectedFile.size);
 
     // 提取码由服务端生成，明文只出现在 init 响应里，confirm 不再返回
     showResult(done.shareUrl || init.shareUrl, init.passcode, maxDownloads);

@@ -1,6 +1,6 @@
 import { getDb } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
-import { json, fail, readJson, getIp, methodNotAllowed } from "../../lib/http.js";
+import { json, fail, readJson, methodNotAllowed } from "../../lib/http.js";
 import { removeTransfer } from "../../lib/gc.js";
 
 // 中途中止上传：前端在 PUT 失败 / 用户取消 / 关闭确认流程时调用。
@@ -13,7 +13,6 @@ export async function onRequest(ctx) {
 
 export async function handle({ request, env }, options = {}) {
   const db = getDb(env);
-  const ip = getIp(request);
   const body = await readJson(request);
   const code = typeof body.code === "string" ? body.code.trim() : "";
 
@@ -27,9 +26,8 @@ export async function handle({ request, env }, options = {}) {
   if (error) return fail(error.message, 500);
   if (!row) return json({ ok: true, released: false, reason: "记录不存在" });
 
-  if (!options.skipIpCheck && row.uploader_ip && row.uploader_ip !== ip) {
-    return fail("无权中止该上传", 403);
-  }
+  // 与 confirm 一致：只认短码，不比对 IP。上传中切网络是常态，拦下来只会留下
+  // 既没对象也没用的 pending 记录。
   // 只回收未完成的上传；已就绪的文件属于用户资产，必须走管理端删除
   if (row.status !== "pending") {
     return json({ ok: true, released: false, reason: `状态为 ${row.status}，不回收` });
