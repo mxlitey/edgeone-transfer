@@ -242,7 +242,9 @@ export async function runFullSweep(db, store, pendingTtlSeconds) {
     // 悄悄返回 ok 会让"清理整体失效"看起来像"今天没有过期记录"。
     missing: Boolean(expired.missing || pending.missing),
     removed: expired.removed + pending.removed,
-    freedObjects:
+    // 这轮一共少了多少"样"东西：记录 + 文件行 + 孤儿对象。
+    // 三者单位不同，别拿来当"释放了多少字节"用；要看分类就各自看上面的 removed / deleted。
+    cleaned:
       expired.removed + pending.removed + (files.removed || 0) + (orphans.deleted || 0),
   };
 }
