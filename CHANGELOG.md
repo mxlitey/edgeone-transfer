@@ -8,6 +8,16 @@
 
 ## 2026-12-11
 
+### 清理无调用方代码
+
+写 `PROJECT_MAP.md` 时逐个核对引用关系，发现三处没有任何调用方的代码，一并清掉：
+
+- `claim_download(code, passcode_hash)`——最早那版"只负责原子扣次"的函数，被 `request_download` 整体取代。危险之处在于它是**第二处能把 `download_count` 加一**的地方，且 `security definer` 绕过 RLS，误调是静默的。
+- `transfer_count(status, q)`——原本给后台单独取总数，后来总数并入 `admin_transfers_page`，只剩一份重复的筛选条件。
+- `makeStore(env)`（`lib/gc.js`）——实际调用处都用 `getBlobStore`。
+
+两个库函数不只在 `schema.sql` 删定义，还各留一句 `drop function if exists`：`create or replace` 只是不再创建，已部署库里那份仍在。退役函数的原因见 `PROJECT_MAP.md` 的 §4。
+
 ### 后台口径统一（可用性只有一个定义）
 
 起因是同一个文件在三处显示不同结论：统计说"可下载 0 个"，筛选"可用"却能查到它，徽章还挂绿色"可用"。根因是"这条链接此刻能不能下载"这个判定被内联了四份。

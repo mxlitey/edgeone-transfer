@@ -93,11 +93,11 @@ edgeone-transfer/
 
 ## 4. 库函数（`db/schema.sql`）
 
-14 个函数。**`transfer_usable` 是"能不能下载"的唯一权威定义**，任何地方要判断可用性都必须调它。
+12 个函数。**`transfer_usable` 是"能不能下载"的唯一权威定义**，任何地方要判断可用性都必须调它。
 
 | 函数 | 语言 | 作用 | 调用方 |
 |---|---|---|---|
-| `transfer_usable(status, expires_at, download_count, max_downloads)` | sql / stable | 就绪 + 没到期 + 次数未用完 | `request_download`、`transfer_stats`、`admin_transfers_page`(×2)、`transfer_count` |
+| `transfer_usable(status, expires_at, download_count, max_downloads)` | sql / stable | 就绪 + 没到期 + 次数未用完 | `request_download`、`transfer_stats`、`admin_transfers_page`(×2) |
 | `request_download(code, passcode_hash, ip, ip_limit, code_limit, window)` | plpgsql | 读记录 + 判状态 + 校验提取码 + 两道限流 + 原子扣次，返回 `{ok, reason}` 或 `{ok, row}` | `api/download/[code].js` |
 | `begin_upload(code, blob_key, file_name, content_type, size_bytes, hash, passcode_hash, passcode_plain, max_downloads, ttl_seconds, uploader_ip, rate_bucket, rate_limit, window)` | plpgsql | 限流 → 内容去重（秒传）→ 登记 files → 建 transfers；返回 `{ok, code, blob_key, file_id, deduped}` | `api/upload/init.js`、`lib/mcp-tools.js`（复用 init 的 handle） |
 | `confirm_upload(code, size_bytes)` | plpgsql | `pending` → `ready`，并把 files 保留期推到该记录的 `expires_at` | `api/upload/confirm.js`、`lib/mcp-tools.js` |
@@ -109,10 +109,18 @@ edgeone-transfer/
 | `drop_transfer(id, blob_key)` | plpgsql | 删记录 + 无引用时删 files 行（对象已由调用方先删） | `lib/gc.js → removeTransfer` |
 | `expire_transfers(limit)` | plpgsql | 批量删过期记录（只删记录） | `lib/gc.js → sweepExpired` |
 | `drop_transfers(ids[], blob_keys[])` | plpgsql | 批量删记录 + 清无引用 files 行 | `lib/gc.js → removeTransfers` |
-| `transfer_count(status, q)` | sql | 只回一个整数总数 | **无调用方**（见 §12） |
-| `claim_download(code, passcode_hash)` | plpgsql | 旧的扣次函数，已被 `request_download` 取代 | **无调用方**（见 §12） |
 
-另有 `drop function if exists public.refund_download(text);`——退款通道已取消，保留这句是为了把已部署过的库清干净。
+### 已退役（只留 drop，不留定义）
+
+退役函数在 `schema.sql` 里只保留一句 `drop function if exists`，不保留 `create`。
+
+| 函数 | 退役原因 |
+|---|---|
+| `refund_download(code)` | 退款通道取消。它会把 `download_count` 减一，留着就有一条能把次数改回负数的写路径 |
+| `claim_download(code, passcode_hash)` | 第二处扣次入口，已被 `request_download` 整体取代 |
+| `transfer_count(status, q)` | 总数已并入 `admin_transfers_page` |
+
+**为什么必须显式 drop**：只删 `create` 不够——已部署的库里那份还在，`create or replace` 只是不再创建它。而且记录删除顺序、扣次这类写路径多留一个入口，日后误调是静默的。
 
 ### 分段落点
 
@@ -168,13 +176,11 @@ edgeone-transfer/
 | `security.js` | `randomCode` `randomPasscode` `normalizePasscode` `isPasscodeShape` `hashCode` `safeEqual` `signAdminToken` `verifyAdminToken` `requireAdmin` `PASSCODE_LENGTH` | 短码/提取码生成、哈希（pepper = `ADMIN_TOKEN_SECRET` 或 `ADMIN_PASSWORD`）、管理令牌 | 各 api |
 | `rate.js` | `hitRateLimit(db, bucket, limit, window)` | 包一层 `hit_rate_limit`；**库异常时降级放行**（`degraded: true`），不把限流变成可用性单点 | `admin/login.js` |
 | `auth.js` | `readApiKey` `resolveAuth` `fingerprint` | MCP 的 API Key 解析；无 Key 也可用（受限） | `mcp.js`、`mcp-tools.js` |
-| `gc.js` | `removeTransfer` `sweepExpired` `sweepPending` `removeTransfers` `sweepOrphans` `runFullSweep` `makeStore` | 回收：单条删除（对象优先）、过期/僵尸/孤儿清理 | `admin/files/[id].js`、`download`、`file`、`upload/abort`、`upload/confirm`（清理）、`mcp-tools`、`cron/cleanup` |
+| `gc.js` | `removeTransfer` `sweepExpired` `sweepPending` `removeTransfers` `sweepOrphans` `runFullSweep` | 回收：单条删除（对象优先）、过期/僵尸/孤儿清理 | `admin/files/[id].js`、`download`、`file`、`upload/abort`、`upload/confirm`（清理）、`mcp-tools`、`cron/cleanup` |
 | `files.js` | `newBlobKey` `sweepOrphanFiles` | 生成 `files/<uuid>` 键；回收"无引用且过了 `files.expires_at`"的文件行 | `upload/init.js`、`gc.js` |
 | `concurrency.js` | `forEachLimit` `DELETE_CONCURRENCY` | 并发池，对象删除按 8 并发 | `files.js`、`gc.js` |
 | `transfer-query.js` | `isUsable` `toPublicRow` `listTransfers` `findTransfer` | 后台与 MCP 共用的查询/整形层。`isUsable` 是 `transfer_usable` 的 JS 镜像 | `admin/files.js`、`admin/files/[id].js`、`file/[code].js`、`mcp-tools.js` |
 | `mcp-tools.js` | `TOOLS` `toolsFor` `callTool` | MCP 五个工具的定义与实现 | `api/mcp.js` |
-
-`makeStore(env)` 目前无调用方（`gc.js` 内部遗留），见 §12。
 
 **`isUsable` 与 `transfer_usable` 必须同步改。** 库端是权威（统计、筛选、扣次闸门都调它），JS 端只在"只拿到一行数据、发不出 rpc"的地方用（`/api/file/:code` 的 `downloadable`）。改判定条件时两处一起改。
 
@@ -299,11 +305,11 @@ PostgREST 每次调用 = 一次 HTTPS 往返，边缘到库跨区域，延迟随
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| `public.claim_download`（库函数） | 无调用方 | 被 `request_download` 取代后留下的旧扣次函数。留着无害，但它是第二个"扣次入口"——日后误调会把 `download_count` 加错，建议下次跑 SQL 时连同 `drop function` 一起清掉 |
-| `public.transfer_count`（库函数） | 无调用方 | 列表总数已并入 `admin_transfers_page`，这个只回整数的函数没有调用方 |
-| `makeStore`（`lib/gc.js`） | 无调用方 | 早期封装，实际都用 `getBlobStore` |
 | `transfers.status = 'deleted'` | 从不写入 | 删除是物理 `delete`；枚举值仅存于 check 约束。多处查询里保留 `status <> 'deleted'` 是防御性写法 |
 | `db/sql/` 段边界 | 随函数大小漂移 | 不要引用"第 N 段"，改完重新切 |
+| `files.js` 与 `gc.js` 的职责重叠 | 可接受 | 前者管 file 行与对象，后者管记录与对象，两者都调用对象存储；拆得不够干净但不影响正确性 |
+
+2026-12-11 已清理的无调用方代码（`claim_download`、`transfer_count`、`makeStore`）见 §4「已退役」。
 
 ## 13. 相关文档
 

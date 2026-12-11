@@ -1,39 +1,20 @@
--- schema.sql 第 2/8 段 · 共 23552 字符 · 源文件指纹 c808dfa58b4f
+-- schema.sql 第 2/8 段 · 共 22450 字符 · 源文件指纹 7b750939e868
 -- 由 db/split.mjs 生成，请勿直接修改；改 schema.sql 后执行 npm run db:split
 
 
 
 -- ============================================================
--- 原子领取下载配额
--- 为什么用函数而不是"先查再改"：并发请求会同时读到 download_count
--- 相同的旧值，导致超发。UPDATE ... WHERE 在单条语句里完成判断与自增，
--- 由数据库的行锁保证原子性。
+-- 退役：claim_download
+--
+-- 这是最早那版"只负责原子扣次"的函数，后来整段下载判断并进了
+-- request_download（读记录 + 判状态 + 验提取码 + 两道限流 + 扣次）。
+-- 它现在没有调用方，却仍是第二个能把 download_count 加一的地方，
+-- 而且绕过 RLS —— 日后误调会静默少一次下载额度，从接口层看不出来。
+--
+-- 只删定义不够：线上库里那份还在，所以这里显式 drop 掉，
+-- 免得以后有人翻到旧版本又把它 create 回来。
 -- ============================================================
-create or replace function public.claim_download(p_code text, p_passcode_hash text)
-returns setof public.transfers
-language plpgsql
-security definer
-as $$
-declare
-  v_row public.transfers;
-begin
-  update public.transfers
-     set download_count   = download_count + 1,
-         last_download_at = now()
-   where code = p_code
-     and status = 'ready'
-     and expires_at > now()
-     and download_count < max_downloads
-     and (passcode_hash is null or passcode_hash = p_passcode_hash)
-  returning * into v_row;
-
-  if found then
-    return next v_row;
-  end if;
-
-  return;
-end;
-$$;
+drop function if exists public.claim_download(text, text);
 
 -- ============================================================
 -- 限流：一次往返完成"计数 + 写入"

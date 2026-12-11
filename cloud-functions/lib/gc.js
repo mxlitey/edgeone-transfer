@@ -249,7 +249,3 @@ export async function runFullSweep(db, store, pendingTtlSeconds) {
       expired.removed + pending.removed + (files.removed || 0) + (orphans.deleted || 0),
   };
 }
-
-export function makeStore(env) {
-  return getBlobStore(env);
-}

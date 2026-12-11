@@ -102,36 +102,17 @@ create table if not exists public.rate_limit_events (
 create index if not exists rate_limit_bucket_idx on public.rate_limit_events (bucket, created_at desc);
 
 -- ============================================================
--- 原子领取下载配额
--- 为什么用函数而不是"先查再改"：并发请求会同时读到 download_count
--- 相同的旧值，导致超发。UPDATE ... WHERE 在单条语句里完成判断与自增，
--- 由数据库的行锁保证原子性。
+-- 退役：claim_download
+--
+-- 这是最早那版"只负责原子扣次"的函数，后来整段下载判断并进了
+-- request_download（读记录 + 判状态 + 验提取码 + 两道限流 + 扣次）。
+-- 它现在没有调用方，却仍是第二个能把 download_count 加一的地方，
+-- 而且绕过 RLS —— 日后误调会静默少一次下载额度，从接口层看不出来。
+--
+-- 只删定义不够：线上库里那份还在，所以这里显式 drop 掉，
+-- 免得以后有人翻到旧版本又把它 create 回来。
 -- ============================================================
-create or replace function public.claim_download(p_code text, p_passcode_hash text)
-returns setof public.transfers
-language plpgsql
-security definer
-as $$
-declare
-  v_row public.transfers;
-begin
-  update public.transfers
-     set download_count   = download_count + 1,
-         last_download_at = now()
-   where code = p_code
-     and status = 'ready'
-     and expires_at > now()
-     and download_count < max_downloads
-     and (passcode_hash is null or passcode_hash = p_passcode_hash)
-  returning * into v_row;
-
-  if found then
-    return next v_row;
-  end if;
-
-  return;
-end;
-$$;
+drop function if exists public.claim_download(text, text);
 
 -- ============================================================
 -- 限流：一次往返完成"计数 + 写入"
@@ -299,32 +280,13 @@ end;
 $$;
 
 -- ============================================================
--- 后台列表总数：只回一个整数，不把整张表拉进函数
--- 关键词同时匹配文件名与短码（SQL 里能用 or，应用侧的 or() 不可用）。
+-- 退役：transfer_count
+--
+-- 原本给后台分页单独取总数用，后来 admin_transfers_page 把
+-- 当页 + 总数 + 统计合并成一次往返，总数在它内部就算好了。
+-- 留着是纯多余，且里面的筛选条件与 admin_transfers_page 是重复的两份。
 -- ============================================================
-create or replace function public.transfer_count(
-  p_status text default '',
-  p_q text default ''
-)
-returns integer
-language sql
-security definer
-as $$
-  select count(*)::integer
-    from public.transfers t
-   where t.status <> 'deleted'
-     and (
-       p_status is null or p_status = ''
-       -- 可用 / 不可用是一对互补分区：两者合起来正好等于"全部"，数字可对账。
-       or (p_status = 'ready'
-           and public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads))
-       or (p_status = 'unusable'
-           and not public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads))
-       -- 其余取值仍按列值匹配，保留给 MCP 这类直接要 pending / disabled 的调用方
-       or (p_status not in ('ready', 'unusable') and t.status = p_status)
-     )
-     and (p_q is null or p_q = '' or t.file_name ilike '%' || p_q || '%' or t.code ilike '%' || p_q || '%');
-$$;
+drop function if exists public.transfer_count(text, text);
 
 -- ============================================================
 -- 退款通道已取消：扣次必须发生在返回流之前（并发下只能"先扣"），
