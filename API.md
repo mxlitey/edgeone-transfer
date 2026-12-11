@@ -179,7 +179,9 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 
 ## 下载计次与退还
 
-扣次在返回字节流**之前**完成（`claim_download` 原子自增），因为并发下"先查再改"必然超发。代价是：字节没送完，用户就白扣一次。
+扣次在返回字节流**之前**完成（`request_download` 内部原子自增），因为并发下"先查再改"必然超发。代价是：字节没送完，用户就白扣一次。
+
+`request_download(p_code, p_passcode_hash, p_ip, ...)` 是下载的唯一路径：读记录、判状态、校验提取码、两道限流、扣次全在库内一次完成，接口只发一次 HTTPS 请求。提取码形状不对的输入在函数外就被拒了，连这次请求都不花。函数缺失（`PGRST202`）时返回 **503**——那是 `schema.sql` 没重跑，属于配置错误，不做降级。
 
 所以下载接口会监听两条中断信号，任一条触发就调 `refund_download` 把那次退回去：
 
@@ -192,7 +194,7 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 
 两个要接受的已知偏差：`x-downloads-remaining` 响应头在扣减时定下，事后退还不会回填，所以它只会少报、不会多报；退还自身失败时也只会少退，不会多退。
 
-这条逻辑依赖 `db/schema.sql` 里的 `refund_download` 函数，升级时记得重跑该脚本。
+这条逻辑依赖 `db/schema.sql` 里的 `refund_download` 与 `request_download` 函数，升级时记得**先重跑该脚本、再发代码**。
 
 ## 回收语义
 

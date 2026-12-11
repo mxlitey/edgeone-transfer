@@ -3,7 +3,6 @@ import { getBlobStore } from "../../lib/blob.js";
 import { getConfig } from "../../lib/config.js";
 import { hashCode, normalizePasscode, isPasscodeShape } from "../../lib/security.js";
 import { json, fail, readJson, getIp, methodNotAllowed } from "../../lib/http.js";
-import { hitRateLimit } from "../../lib/rate.js";
 import { removeTransfer } from "../../lib/gc.js";
 
 // 提取码的两道限流：按 IP+短码挡单点爆破，按短码整体挡换 IP 的分布式尝试。
@@ -39,18 +38,16 @@ async function handle({ request, params, env, waitUntil }) {
   const passcodeHash = submitted ? hashCode(submitted, cfg.tokenSecret) : null;
 
   // 主路径：一次 RPC 完成"读记录 + 校验提取码 + 两道限流 + 原子扣次"。
-  // 迁移未执行（函数不存在）时返回 null，退回下面那条多步流程，功能不受影响。
-  const fast = await requestDownload(db, { code, passcodeHash, ip });
-
-  let record;
-  if (fast) {
-    if (!fast.ok) return denyFast(fast, { db, env });
-    record = fast.row;
-  } else {
-    const legacy = await claimLegacy({ db, env, cfg, code, submitted, passcodeHash, ip });
-    if (legacy.response) return legacy.response;
-    record = legacy.record;
+  // 不做多步流程兜底：函数缺失只可能是那次 create or replace 没跑，
+  // 这是配置错误，应当当场暴露，而不是悄悄退回六次往返的旧路径——
+  // 那条路径和这里的 SQL 逻辑重复，改了一边必然和另一边发散。
+  const result = await requestDownload(db, { code, passcodeHash, ip });
+  if (!result) {
+    console.error("[download] 缺少数据库函数 request_download，请执行 db/schema.sql");
+    return fail("服务正在升级，请稍后再试", 503);
   }
+  if (!result.ok) return denyFast(result, { db, env });
+  const record = result.row;
 
   // 从这一刻起次数已经扣掉了。此后任何一个"没送完"的结局都必须退回去，
   // 否则弱网用户会遇到最难受的一种失败：次数没了，文件也没拿到。
@@ -122,8 +119,7 @@ async function handle({ request, params, env, waitUntil }) {
 
 /**
  * 一次往返拿到"能不能下"的结论。
- * 返回 null 表示函数不存在（迁移没跑），调用方走旧流程；
- * 返回 { ok: true, row } 或 { ok: false, reason }。
+ * 返回 null 表示函数不存在（create or replace 没执行），调用方应当报错而非降级。
  */
 async function requestDownload(db, { code, passcodeHash, ip }) {
   const { data, error } = await db.rpc("request_download", {
@@ -136,21 +132,16 @@ async function requestDownload(db, { code, passcodeHash, ip }) {
   });
 
   if (error) {
-    // 只把"函数不存在"当成需要回退的信号；其他错误照实报，别把库故障伪装成 404
-    if (isMissingFunction(error)) return null;
-    throw error;
+    // PGRST202 是这个客户端对"schema 缓存里找不到该函数"的固定错误码。
+    // 其余错误（网络中断、库不可用）照实记为 5xx，别伪装成 404 或"正在升级"。
+    if (error.code === "PGRST202") return null;
+    console.error(`[download] request_download 调用失败 ${error.code || ""}：${error.message}`);
+    return { ok: false, reason: "db_error" };
   }
 
-  const result = Array.isArray(data) ? data[0] : data;
-  return result && typeof result === "object" ? result : null;
-}
-
-function isMissingFunction(error) {
-  const message = String(error?.message || "");
-  return (
-    error?.code === "PGRST202" ||
-    /could not find the function|function .* does not exist|does not exist/i.test(message)
-  );
+  // rpc 的 data 恒为数组（RETURNS json 时就是 [ {...} ]），单行取首元素
+  const value = Array.isArray(data) ? data[0] : data;
+  return value && typeof value === "object" ? value : null;
 }
 
 function denyFast(result, { db, env }) {
@@ -173,6 +164,8 @@ function denyFast(result, { db, env }) {
       return fail("该链接的提取码尝试次数过多，请 10 分钟后再试", 429);
     case "pending":
       return handleStalePending(result, { db, env });
+    case "db_error":
+      return fail("服务暂时不可用，请稍后再试", 500);
     default:
       return fail("暂时无法下载，请稍后再试", 409);
   }
@@ -188,64 +181,6 @@ async function handleStalePending(result, { db, env }) {
     return fail("上传未完成，链接已失效", 410);
   }
   return fail("文件正在准备中，请稍后再试", 409);
-}
-
-/**
- * 迁移尚未执行时的旧流程：读记录 → 校验 → 限流 → 扣次。
- * 比 RPC 版本多几次往返，但保证在库还没升级时功能完全不受影响。
- */
-async function claimLegacy({ db, env, cfg, code, submitted, passcodeHash, ip }) {
-  const { data: row, error } = await db.from("transfers").select("*").eq("code", code).maybeSingle();
-  if (error) return { response: fail(error.message, 500) };
-  if (!row || row.status === "deleted") return { response: fail("文件不存在或已删除", 404) };
-
-  if (row.status === "pending") {
-    const age = Date.now() - new Date(row.created_at).getTime();
-    if (age > cfg.pendingTtlSeconds * 1000) {
-      await removeTransfer(db, getBlobStore(env), row);
-      return { response: fail("上传未完成，链接已失效", 410) };
-    }
-    return { response: fail("文件正在准备中，请稍后再试", 409) };
-  }
-  if (row.status === "disabled") return { response: fail("该分享已被管理员停用", 410) };
-  if (new Date(row.expires_at).getTime() <= Date.now()) {
-    return { response: fail("链接已过期", 410) };
-  }
-
-  if (row.passcode_hash) {
-    if (!submitted) {
-      return { response: json({ error: "需要提取码", requiresPasscode: true }, 401) };
-    }
-
-    const perIp = await hitRateLimit(db, `passcode:${ip}:${code}`, PASSCODE_IP_LIMIT, PASSCODE_WINDOW);
-    if (!perIp.allowed) return { response: fail("尝试过于频繁，请 10 分钟后再试", 429) };
-
-    const perCode = await hitRateLimit(
-      db,
-      `passcode:code:${code}`,
-      PASSCODE_CODE_LIMIT,
-      PASSCODE_WINDOW,
-    );
-    if (!perCode.allowed) {
-      return { response: fail("该链接的提取码尝试次数过多，请 10 分钟后再试", 429) };
-    }
-
-    if (passcodeHash !== row.passcode_hash) {
-      return { response: json({ error: "提取码错误", requiresPasscode: true }, 403) };
-    }
-  }
-
-  // 原子扣减：判断与自增在同一条 UPDATE 里完成，并发下不会超发
-  const { data: claimed, error: rpcError } = await db.rpc("claim_download", {
-    p_code: code,
-    p_passcode_hash: passcodeHash,
-  });
-  if (rpcError) return { response: fail(rpcError.message, 500) };
-
-  const record = Array.isArray(claimed) ? claimed[0] : claimed;
-  if (!record) return { response: fail("下载次数已用完或链接已失效", 410) };
-
-  return { record };
 }
 
 /**
