@@ -314,8 +314,11 @@ as $$
   select json_build_object(
     'files',   (select count(*) from public.files),
     'total',   (select count(*) from public.transfers where status <> 'deleted'),
+    -- "可下载"必须与 /api/file/:code 的判定一致：就绪、没过期、次数还没用完。
+    -- 少最后一条会把已耗尽的链接算成可下载，后台那个数字就会骗人。
     'ready',   (select count(*) from public.transfers
-                 where status = 'ready' and expires_at > now()),
+                 where status = 'ready' and expires_at > now()
+                   and download_count < max_downloads),
     'pending', (select count(*) from public.transfers where status = 'pending'),
     'expired', (select count(*) from public.transfers
                  where expires_at <= now() and status <> 'deleted'),

@@ -1,4 +1,4 @@
--- schema.sql 第 2/7 段 · 共 21833 字符 · 源文件指纹 9fce6190d2d2
+-- schema.sql 第 2/7 段 · 共 21978 字符 · 源文件指纹 d13e2ed9d8c2
 -- 由 db/split.mjs 生成，请勿直接修改；改 schema.sql 后执行 npm run db:split
 
 
