@@ -126,8 +126,17 @@ export async function removeTransfers(db, store, rows) {
       }));
       return result;
     }
-    const value = rpcValue(data);
-    sharedKeys = new Set(Array.isArray(value) ? value : []);
+    // PostgREST 对 `returns text[]` 是**展开成多行**返回的（["k1","k2"]），
+    // 不是 [["k1","k2"]]。所以这里不能用 rpcValue —— 那会取到 data[0]，
+    // 也就是第一个字符串本身，Array.isArray 判假后 sharedKeys 永远是空集，
+    // 于是"别人的字节"被当成无人共用而删掉，链接变死链。
+    // 两种形态都兼容，宁可多写一行也不依赖上游序列化细节。
+    const rows_ = Array.isArray(data) ? data : [data];
+    sharedKeys = new Set(
+      rows_
+        .flatMap((entry) => (Array.isArray(entry) ? entry : [entry]))
+        .filter((entry) => typeof entry === "string" && entry),
+    );
   }
   result.shared = sharedKeys.size;
 
