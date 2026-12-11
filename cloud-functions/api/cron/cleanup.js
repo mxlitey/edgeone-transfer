@@ -28,5 +28,13 @@ export async function onRequest({ request, env }) {
     .delete()
     .lt("created_at", new Date(Date.now() - RATE_LOG_TTL).toISOString());
 
+  // 批量删除函数没建：过期记录一条都没清，这是配置错误，不能报 ok
+  if (sweep.missing) {
+    console.error(
+      "[cron] 缺少数据库函数 transfer_shared_many / drop_transfers，请执行 db/schema.sql",
+    );
+    return json({ ok: false, error: "清理函数缺失，请执行 db/schema.sql", ...sweep }, 503);
+  }
+
   return json({ ok: true, ...sweep });
 }

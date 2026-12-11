@@ -1,6 +1,7 @@
 import { rpcValue, isMissingFunction } from "./db.js";
 import { getBlobStore } from "./blob.js";
 import { sweepOrphanFiles } from "./files.js";
+import { DELETE_CONCURRENCY, forEachLimit } from "./concurrency.js";
 
 // 每轮处理的条数，避免单次函数执行被大批量删除拖过 maxDuration
 const BATCH = 300;
@@ -71,7 +72,7 @@ export async function sweepExpired(db, store, limit = BATCH) {
     .neq("status", "deleted")
     .limit(limit);
 
-  return dropAll(db, store, data || []);
+  return removeTransfers(db, store, data || []);
 }
 
 /**
@@ -88,18 +89,92 @@ export async function sweepPending(db, store, pendingTtlSeconds, limit = BATCH) 
     .lt("created_at", before)
     .limit(limit);
 
-  return dropAll(db, store, data || []);
+  return removeTransfers(db, store, data || []);
 }
 
-async function dropAll(db, store, rows) {
-  let removed = 0;
-  const failed = [];
-  for (const row of rows) {
-    const result = await removeTransfer(db, store, row);
-    if (result.removed) removed += 1;
-    else failed.push({ id: row.id, reason: result.reason });
+/**
+ * 批量删除一批记录及其对象。
+ *
+ * 相比逐条 removeTransfer，把"每条查一次引用"和"每条删一次记录"合并成两次 RPC：
+ * 3N 次网络调用降到 N+2 次。对象删除本身没法合并（SDK 只接受单个 key），
+ * 但它彼此独立，所以用有界并发跑——那一半耗时才是 cron 超时的主因。
+ *
+ * 不变式一个字都没放松：
+ *   对象优先、记录兜底 —— 对象删失败的记录必须留着，否则对象失去索引、永远回收不到；
+ *   共享字节只删记录 —— 同批记录彼此不算引用，但批外仍在引用的绝不能删对象。
+ */
+export async function removeTransfers(db, store, rows) {
+  const list = (rows || []).filter((row) => row && row.id);
+  const result = { scanned: list.length, removed: 0, files: 0, shared: 0, failed: [] };
+  if (list.length === 0) return result;
+
+  const ids = list.map((row) => row.id);
+  const keys = [...new Set(list.map((row) => row.blob_key).filter(Boolean))];
+
+  let sharedKeys = new Set();
+  if (keys.length > 0) {
+    const { data, error } = await db.rpc("transfer_shared_many", {
+      p_blob_keys: keys,
+      p_exclude_ids: ids,
+    });
+    if (error) {
+      if (isMissingFunction(error)) return { ...result, missing: true };
+      // 引用查不清就一条都不删：留垃圾只是占空间，删错了是数据丢失
+      result.failed = list.map((row) => ({
+        id: row.id,
+        reason: `引用检查失败：${error.message}`,
+      }));
+      return result;
+    }
+    const value = rpcValue(data);
+    sharedKeys = new Set(Array.isArray(value) ? value : []);
   }
-  return { scanned: rows.length, removed, failed };
+  result.shared = sharedKeys.size;
+
+  // 没有 key 的记录、以及字节仍被批外记录共用的，只删记录不碰对象。
+  // 剩下的按 key 分组：同批里秒传出来的多条记录指向同一个 blob_key，
+  // 只能删一次对象——按记录遍历会重复删同一个 key，第二次要么白跑一次调用，
+  // 要么在严格实现下报错、把这条记录误判为失败而留在库里。
+  const byKey = new Map();
+  const removable = [];
+  for (const row of list) {
+    if (!row.blob_key || sharedKeys.has(row.blob_key)) {
+      removable.push(row.id);
+      continue;
+    }
+    const bucket = byKey.get(row.blob_key);
+    if (bucket) bucket.push(row.id);
+    else byKey.set(row.blob_key, [row.id]);
+  }
+
+  await forEachLimit([...byKey.entries()], DELETE_CONCURRENCY, async ([key, rowIds]) => {
+    try {
+      await store.delete(key);
+      removable.push(...rowIds);
+    } catch (error) {
+      // 字节没删掉，这些记录一条都不能删：删了就成无索引孤儿
+      for (const id of rowIds) {
+        result.failed.push({ id, reason: error?.message || "对象删除失败" });
+      }
+    }
+  });
+
+  if (removable.length === 0) return result;
+
+  const dropped = await db.rpc("drop_transfers", {
+    p_ids: removable,
+    p_blob_keys: keys,
+  });
+  if (dropped.error) {
+    if (isMissingFunction(dropped.error)) return { ...result, missing: true };
+    result.failed.push({ id: null, reason: `记录删除失败：${dropped.error.message}` });
+    return result;
+  }
+
+  const value = rpcValue(dropped.data);
+  result.removed = Number(value?.removed) || 0;
+  result.files = Number(value?.files) || 0;
+  return result;
 }
 
 async function collectActiveKeys(db) {
@@ -148,15 +223,16 @@ export async function sweepOrphans(db, store, { prefix = "files/", maxPages = 20
     const blobs = result?.blobs || [];
     scanned += blobs.length;
 
-    for (const blob of blobs) {
-      if (active.has(blob.key)) continue;
+    // 孤儿之间互不相关，同样按批并发删；串行时单页就该吃掉小半预算
+    const targets = blobs.filter((blob) => !active.has(blob.key));
+    await forEachLimit(targets, DELETE_CONCURRENCY, async (blob) => {
       try {
         await store.delete(blob.key);
         deleted += 1;
       } catch (error) {
         failed.push({ key: blob.key, reason: error?.message || "删除失败" });
       }
-    }
+    });
 
     cursor = result?.cursor;
     if (!cursor || blobs.length === 0) break;
@@ -178,6 +254,9 @@ export async function runFullSweep(db, store, pendingTtlSeconds) {
     pending,
     files,
     orphans,
+    // 批量函数没建时上面两条一条都没删。这必须往上抛：
+    // 悄悄返回 ok 会让"清理整体失效"看起来像"今天没有过期记录"。
+    missing: Boolean(expired.missing || pending.missing),
     removed: expired.removed + pending.removed,
     freedObjects:
       expired.removed + pending.removed + (files.removed || 0) + (orphans.deleted || 0),

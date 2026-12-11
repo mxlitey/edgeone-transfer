@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { DELETE_CONCURRENCY, forEachLimit } from "./concurrency.js";
 
 // 一个 Blob 一行：文件本身的元信息（内容指纹、类型、大小、上传时间、保留期限）。
 // 分享记录只引用它，不再各自复制一份"这个文件长什么样"。
@@ -39,16 +40,23 @@ export async function sweepOrphanFiles(db, store, limit = 100) {
   if (refError) return { skipped: true, reason: refError.message };
 
   const alive = new Set((refs || []).map((row) => row.blob_key));
-  let removed = 0;
-  for (const row of rows) {
-    if (alive.has(row.blob_key)) continue;
+  const targets = rows.filter((row) => row.blob_key && !alive.has(row.blob_key));
+  if (targets.length === 0) return { scanned: rows.length, removed: 0 };
+
+  // 对象删除每条一次独立调用，合并不了，只能并发；
+  // 删成功的 id 攒起来一次删行，而不是每条一条 delete 语句。
+  const gone = [];
+  await forEachLimit(targets, DELETE_CONCURRENCY, async (row) => {
     try {
       await store.delete(row.blob_key);
-      await db.from("files").delete().eq("id", row.id);
-      removed += 1;
+      gone.push(row.id);
     } catch {
-      /* 下一轮再试 */
+      /* 对象删不掉就把行留着，下一轮再试：先删行会让对象失去索引 */
     }
-  }
-  return { scanned: rows.length, removed };
+  });
+  if (gone.length === 0) return { scanned: rows.length, removed: 0 };
+
+  const { error: dropError } = await db.from("files").delete().in("id", gone);
+  if (dropError) return { scanned: rows.length, removed: 0, reason: dropError.message };
+  return { scanned: rows.length, removed: gone.length };
 }
