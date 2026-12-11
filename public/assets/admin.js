@@ -149,7 +149,9 @@ function renderRows() {
             <div class="cell-code">
               <a class="code-link" href="/d/${encodeURIComponent(item.code)}" target="_blank" rel="noopener" title="打开下载页">${escapeHtml(item.code)}</a>${
                 item.hasPasscode
-                  ? ` <span class="code-pass">提取码 ${item.passcode ? escapeHtml(item.passcode) : "已丢失"}</span>`
+                  ? ` <span class="code-pass">${
+                      item.passcode ? `提取码 ${escapeHtml(item.passcode)}` : "提取码未留存"
+                    }</span>`
                   : ""
               }
             </div>
