@@ -57,7 +57,8 @@ npx edgeone makers dev
 ### 1. 初始化数据库
 
 1. 控制台 → 存储 → PostgreSQL → 创建数据库。
-2. 进入数据库 → **SQL 编辑器**，执行 [`db/schema.sql`](./db/schema.sql)。
+2. 进入数据库 → **SQL 编辑器**，按顺序执行 [`db/sql/01.sql`](./db/sql) … `07.sql`。
+   控制台编辑器对单次执行的文本长度有上限，整份 `schema.sql` 已经贴不进去，所以按语句边界预先切好了。
 3. 数据库详情 → **项目绑定** → 选择本项目，确认变量前缀为 `MY_PG`。
 4. **重新部署**，否则环境变量不生效。
 
@@ -70,6 +71,10 @@ npx edgeone makers dev
 - 补 `passcode_plain` 列（提取码明文，仅管理端可见）
 - 重建 `transfer_stats()`：`files` 是 Blob 里的真实文件数（去重后），`total` 是分享条数，占用空间也只算一份
 - 新增一次往返的业务函数：`begin_upload()`（上传）、`request_download()`（下载）、`admin_transfers_page()`（后台列表）、`patch_transfer()`（后台改单条）、`confirm_upload()`、`hit_rate_limit()`（限流）、`transfer_count()`、`transfer_shared()` / `drop_transfer()`（删除）
+
+**分段文件是生成物，不要手改。** 唯一来源仍是 `schema.sql`，改完执行 `npm run db:split` 重新切；`npm run db:check` 会校验 `db/sql/` 是否已与 `schema.sql` 同步（比对指纹），过期就报错。切分器只做"按顶层分号装箱"，不做任何改写，切完会原样拼回校验，不一致直接失败——所以不存在"手写第二份 SQL 然后两边发散"。
+
+单条语句不能再切（一条 `create function` 就是一个执行单位），目前最大的是 `begin_upload`，**3,777 字符**——这是控制台上限的硬底线。如果你的编辑器上限比它更小，只能先删函数里的注释再切。
 
 这份脚本现在是**硬依赖**：上传、确认、下载、后台列表都只走库函数，函数缺失就 503，不再有"缺列时退回旧结构"的降级分支（理由见下节）。所以升级时务必**先在控制台跑完这个脚本，再推送代码**——顺序反了，用户会看到"服务正在升级"。
 

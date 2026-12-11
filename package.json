@@ -10,7 +10,9 @@
   },
   "scripts": {
     "dev": "edgeone makers dev",
-    "deploy": "edgeone makers deploy"
+    "deploy": "edgeone makers deploy",
+    "db:split": "node db/split.mjs",
+    "db:check": "node db/split.mjs --check"
   },
   "dependencies": {
     "@edgeone/makers-pg": "latest",

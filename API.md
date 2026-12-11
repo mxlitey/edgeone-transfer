@@ -194,7 +194,7 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 
 两个要接受的已知偏差：`x-downloads-remaining` 响应头在扣减时定下，事后退还不会回填，所以它只会少报、不会多报；退还自身失败时也只会少退，不会多退。
 
-这条逻辑依赖 `db/schema.sql` 里的 `refund_download` 与 `request_download` 函数，升级时记得**先重跑该脚本、再发代码**。
+这条逻辑依赖 `db/schema.sql` 里的 `refund_download` 与 `request_download` 函数，升级时记得**先重跑该脚本、再发代码**。控制台 SQL 编辑器有长度上限，`db/sql/01..07.sql` 是同一份脚本按语句边界切好的分段，按序号执行即可（改 `schema.sql` 后跑 `npm run db:split` 重新生成）。
 
 ## 往返次数
 
