@@ -210,7 +210,7 @@ submitBtn.addEventListener("click", async () => {
     const done = await confirmWithRetry(code, selectedFile.size);
 
     // 提取码由服务端生成，明文只出现在 init 响应里，confirm 不再返回
-    showResult(done.shareUrl || init.shareUrl, init.passcode, maxDownloads);
+    showResult(selectedFile.name, done.shareUrl || init.shareUrl, init.passcode, maxDownloads);
   } catch (error) {
     // 对象已完整上传、只是确认失败时不要回收，重试 confirm 还能救回来
     if (!uploaded) await releaseUpload(code);
@@ -224,33 +224,26 @@ submitBtn.addEventListener("click", async () => {
   }
 });
 
-function showResult(shareUrl, passcode, maxDownloads) {
+function showResult(fileName, shareUrl, passcode, maxDownloads) {
   panel.hidden = true;
   resultCard.hidden = false;
 
-  $("#shareUrl").value = shareUrl;
-
-  if (passcode) {
-    $("#passcodeBox").hidden = false;
-    $("#sharePasscode").value = passcode;
-  }
+  // 一段能直接粘进聊天框的文案：文件名、链接、提取码各占一行。
+  // 用 \n 拼装后交给 textContent，文件名里的尖括号之类不会被当 HTML 执行。
+  const lines = [fileName, `分享链接：${shareUrl}`];
+  if (passcode) lines.push(`提取码：${passcode}`);
+  const shareText = lines.join("\n");
+  $("#shareText").textContent = shareText;
 
   $("#resultMeta").innerHTML = `
     <span class="badge badge-blue">可下载 ${maxDownloads} 次</span>
     <span class="badge badge-gray">${TTL_SECONDS / 3600} 小时后失效</span>
     ${passcode ? '<span class="badge badge-green">已设置提取码</span>' : ""}`;
 
-  $("#copyUrl").addEventListener("click", async () => {
-    const ok = await copyText(shareUrl);
-    toast(ok ? "链接已复制" : "复制失败，请手动选择", ok ? "success" : "error");
+  $("#copyShare").addEventListener("click", async () => {
+    const ok = await copyText(shareText);
+    toast(ok ? "已复制，粘贴发给对方即可" : "复制失败，请手动选择文字", ok ? "success" : "error");
   });
-
-  if (passcode) {
-    $("#copyPasscode").addEventListener("click", async () => {
-      const ok = await copyText(passcode);
-      toast(ok ? "提取码已复制" : "复制失败，请手动选择", ok ? "success" : "error");
-    });
-  }
 
   $("#again").addEventListener("click", () => location.reload());
 }

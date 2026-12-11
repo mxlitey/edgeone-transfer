@@ -73,7 +73,7 @@ MCP 端点就部署在站点自身：`POST /api/mcp`，遵循 MCP Streamable HTT
 
 ### 提取码
 
-提取码**由服务端生成，固定 4 位小写字母或数字**，不接受自定义值：`create_upload_link` 传 `passcode: true` 即可。明文出现在 `init` 响应的 `passcode` 字段，**只此一次**——库里只存 `sha256(pepper + code)`，管理员也看不到，丢了只能重新上传。
+提取码**由服务端生成，固定 4 位小写字母或数字**，不接受自定义值：`create_upload_link` 传 `passcode: true` 即可；**不传这个字段按"需要提取码"处理**，想要公开链接必须显式传 `passcode: false`。明文出现在 `init` 响应的 `passcode` 字段，同时库里另存一份明文（`passcode_plain`）供管理员在后台回看——校验始终走 `sha256(pepper + code)`，明文只在管理端列表接口里出现，MCP 与 v1 API 不返回。
 
 字符集是 32 个字符：`23456789abcdefghijkmnpqrstuvwxyz`，去掉了 `0`、`o`、`1`、`l` 四个最容易看错的字符。比对前输入会统一转小写，所以对方开着 CapsLock 输入也不会失败。
 
@@ -159,7 +159,7 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 | GET | `/api/file/:code` | 查询元信息（不扣次数、不需提取码） |
 | POST | `/api/download/:code` | 校验提取码 + 原子扣次 + 流式下载 |
 | POST | `/api/admin/login` | 管理密码换令牌（12 小时） |
-| GET/PATCH/DELETE | `/api/admin/files`、`/api/admin/files/:id` | 后台列表与文件管理 |
+| GET/PATCH/DELETE | `/api/admin/files`、`/api/admin/files/:id` | 后台列表与文件管理；列表额外返回提取码明文 `passcode`（仅管理端） |
 | POST | `/api/cron/cleanup` | 定时回收，可配 `CRON_SECRET` 保护 |
 | POST | `/api/mcp` | 云端 MCP 端点 |
 

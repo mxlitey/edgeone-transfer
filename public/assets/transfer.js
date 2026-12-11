@@ -1,4 +1,4 @@
-import { $, api, formatBytes, relativeTime, toast, escapeHtml, filenameFromDisposition } from "./common.js";
+import { $, api, formatBytes, formatDate, toast, escapeHtml, filenameFromDisposition } from "./common.js";
 
 const app = $("#app");
 
@@ -42,7 +42,9 @@ function render(info) {
       <div class="dl-meta">
         <span>${formatBytes(info.size)}</span>
         <span>剩余 ${remaining} / ${info.maxDownloads} 次</span>
-        <span>${relativeTime(info.expiresAt)}</span>
+        <span>${info.expired
+          ? `已于 ${formatDate(info.expiresAt)} 过期`
+          : `有效期至 ${formatDate(info.expiresAt)}`}</span>
       </div>
     </div>
 

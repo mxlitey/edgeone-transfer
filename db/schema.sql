@@ -14,6 +14,7 @@ create table if not exists public.transfers (
   status          text not null default 'pending'
                   check (status in ('pending', 'ready', 'disabled', 'deleted')),
   passcode_hash   text,
+  passcode_plain  text,
   max_downloads   integer not null default 2 check (max_downloads between 1 and 10),
   download_count  integer not null default 0,
   expires_at      timestamptz not null,
@@ -27,6 +28,10 @@ create index if not exists transfers_code_idx          on public.transfers (code
 create index if not exists transfers_status_expires_idx on public.transfers (status, expires_at);
 create index if not exists transfers_created_idx       on public.transfers (created_at desc);
 create index if not exists transfers_ip_created_idx    on public.transfers (uploader_ip, created_at desc);
+
+-- 老库补列：提取码明文只给管理后台回看用，校验仍然走 passcode_hash。
+-- 没有这一列时上传不会失败（写入会退回只存哈希），但后台看不到提取码。
+alter table public.transfers add column if not exists passcode_plain text;
 
 -- 限流事件表（滑动窗口计数用）
 create table if not exists public.rate_limit_events (

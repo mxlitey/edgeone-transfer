@@ -38,7 +38,7 @@
         <div class="field">
           <label for="passcode">提取码</label>
           <label class="toggle" for="passcode">
-            <input type="checkbox" id="passcode">
+            <input type="checkbox" id="passcode" checked>
             <span>需要提取码</span>
           </label>
         </div>
@@ -52,7 +52,7 @@
         </div>
         <div class="field">
           <label>有效期</label>
-          <div class="static-value">固定 24 小时</div>
+          <div class="static-value">24 小时</div>
         </div>
       </div>
 
@@ -70,14 +70,9 @@
       <h2>上传完成</h2>
       <p class="sub">发给对方即可下载</p>
 
-      <div class="copy-box">
-        <input id="shareUrl" type="text" readonly>
-        <button class="btn btn-sm" id="copyUrl" style="height:42px">复制</button>
-      </div>
-
-      <div id="passcodeBox" class="copy-box" hidden>
-        <input id="sharePasscode" type="text" readonly>
-        <button class="btn btn-sm" id="copyPasscode" style="height:42px">复制</button>
+      <div class="share">
+        <div class="share-text" id="shareText"></div>
+        <button class="btn btn-block" id="copyShare">一键复制全部</button>
       </div>
 
       <div class="result-meta" id="resultMeta"></div>

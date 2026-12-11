@@ -34,7 +34,8 @@ export async function handle({ request, env, waitUntil }, options = {}) {
   if (body.passcode != null && typeof body.passcode !== "boolean") {
     return fail("passcode 只接受布尔值：提取码由服务端生成 4 位小写字母或数字，不接受自定义值");
   }
-  const needsPasscode = body.passcode === true;
+  // 不传这个字段就按"需要提取码"处理：默认更安全，想要公开链接得显式说不。
+  const needsPasscode = body.passcode !== false;
   const maxDownloads = body.maxDownloads == null ? 2 : Number(body.maxDownloads);
 
   if (!fileName || fileName.length > 255) return fail("文件名无效");
@@ -71,11 +72,11 @@ export async function handle({ request, env, waitUntil }, options = {}) {
   const expiresAt = new Date(Date.now() + cfg.ttlSeconds * 1000).toISOString();
   const uploadExpiresAt = new Date(Date.now() + cfg.uploadUrlTtlSeconds * 1000).toISOString();
 
-  // 明文只在这一次响应里出现：库里只存哈希。
-  // 代价是丢了就找不回来（管理员也看不到），所以前端要强调"创建后立即复制"。
+  // 库里有哈希用于校验，另存一份明文供管理员回看——
+  // 丢了提取码就得重传文件，这个代价比"管理员能看见自己站的提取码"更高。
   const passcode = needsPasscode ? randomPasscode() : "";
 
-  const { error } = await db.from("transfers").insert({
+  const row = {
     code,
     blob_key: blobKey,
     file_name: fileName,
@@ -86,7 +87,14 @@ export async function handle({ request, env, waitUntil }, options = {}) {
     max_downloads: maxDownloads,
     expires_at: expiresAt,
     uploader_ip: ip,
-  });
+  };
+
+  let { error } = await db.from("transfers").insert({ ...row, passcode_plain: passcode || null });
+  if (error && /passcode_plain/i.test(error.message || "")) {
+    // 老库还没执行新版 schema.sql（没有 passcode_plain 列）：
+    // 退回只存哈希，上传本身不能因为少一列而失败。
+    ({ error } = await db.from("transfers").insert(row));
+  }
   if (error) return fail(`写入记录失败：${error.message}`, 500);
 
   const { url } = await store.createUploadUrl(blobKey, {

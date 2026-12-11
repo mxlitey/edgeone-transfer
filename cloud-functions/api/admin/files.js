@@ -17,7 +17,8 @@ export async function onRequest({ request, env }) {
   const db = getDb(env);
 
   try {
-    const result = await listTransfers(db, { page, pageSize, status, q });
+    // 管理后台要看提取码明文（用户丢了提取码得能找回），MCP 与 v1 API 不给。
+    const result = await listTransfers(db, { page, pageSize, status, q, withPasscode: true });
     const { data: stats } = await db.rpc("transfer_stats");
     return json({ ...result, stats: stats || null });
   } catch (error) {

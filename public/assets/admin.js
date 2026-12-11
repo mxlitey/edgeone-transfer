@@ -146,7 +146,13 @@ function renderRows() {
         <tr data-id="${escapeHtml(item.id)}">
           <td>
             <div class="cell-name" title="${escapeHtml(item.file_name)}">${escapeHtml(item.file_name)}</div>
-            <div class="cell-code">${escapeHtml(item.code)}${item.hasPasscode ? " · 有提取码" : ""}</div>
+            <div class="cell-code">
+              <a class="code-link" href="/d/${encodeURIComponent(item.code)}" target="_blank" rel="noopener" title="打开下载页">${escapeHtml(item.code)}</a>${
+                item.hasPasscode
+                  ? ` <span class="code-pass">提取码 ${item.passcode ? escapeHtml(item.passcode) : "已丢失"}</span>`
+                  : ""
+              }
+            </div>
           </td>
           <td class="cell-muted">${formatBytes(item.size_bytes)}</td>
           <td class="cell-muted">${item.download_count} / ${item.max_downloads}</td>
