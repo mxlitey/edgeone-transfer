@@ -18,7 +18,7 @@ export async function onRequest(ctx) {
   return handle(ctx);
 }
 
-async function handle({ request, params, env, waitUntil }) {
+async function handle({ request, params, env }) {
   const cfg = getConfig(env);
   const db = getDb(env);
   const ip = getIp(request);
@@ -49,63 +49,24 @@ async function handle({ request, params, env, waitUntil }) {
   if (!result.ok) return denyFast(result, { db, env });
   const record = result.row;
 
-  // 从这一刻起次数已经扣掉了。此后任何一个"没送完"的结局都必须退回去，
-  // 否则弱网用户会遇到最难受的一种失败：次数没了，文件也没拿到。
-  const ticket = downloadTicket(db, code, waitUntil);
-
+  // 次数在这里已经原子扣掉了。扣次必须在返回流之前——否则两个并发请求会
+  // 同时看到"还剩 1 次"而双双放行。代价是读流失败时这次不会退回，属于已知取舍。
   const store = getBlobStore(env);
   let stream;
   try {
     stream = await store.get(record.blob_key, { type: "stream", consistency: "strong" });
   } catch (error) {
-    ticket.refundIfIncomplete();
     return fail(`读取文件失败：${error.message}`, 500);
   }
-  if (!stream) {
-    // 对象不存在，这次下载注定失败——立刻退还，别让用户白扣一次
-    ticket.refundIfIncomplete();
-    return fail("文件已丢失，请联系管理员", 404);
-  }
-
-  // 把存储流包一层，唯一目的是判断它究竟有没有被读完。
-  // 独立 ReadableStream 的 cancel() 会在下游放弃时被调用（关页面、断网、
-  // fetch 中断），这就是那个可用的 cancel 回调；读到 done 才记为完成。
-  const reader = stream.getReader();
-  const payload = new ReadableStream({
-    async pull(controller) {
-      let chunk;
-      try {
-        chunk = await reader.read();
-      } catch (error) {
-        controller.error(error);
-        return;
-      }
-      if (chunk.done) {
-        ticket.complete();
-        controller.close();
-        return;
-      }
-      controller.enqueue(chunk.value);
-    },
-    cancel(reason) {
-      ticket.refundIfIncomplete();
-      reader.cancel(reason).catch(() => {});
-    },
-  });
-
-  // 双通道兜底：有的运行时只 abort request.signal 而不触发流的 cancel()，
-  // 两者都指向同一个幂等退款，谁先到谁生效，不会重复退。
-  if (request.signal) {
-    if (request.signal.aborted) ticket.refundIfIncomplete();
-    else request.signal.addEventListener("abort", () => ticket.refundIfIncomplete());
-  }
+  if (!stream) return fail("文件已丢失，请联系管理员", 404);
 
   const encodedName = encodeURIComponent(record.file_name || "download");
-  // 注意：若事后发生退还，这个值会偏小——头部在扣减时就已定下，
-  // 无法随退还更新。宁可少报一次，也不在下载前多报。
+  // 不再有事后退还，这个数字就是最终的剩余次数
   const remaining = Math.max(0, record.max_downloads - record.download_count);
 
-  return new Response(payload, {
+  // 直接把存储流交给 Response：原来那层 ReadableStream 包装只是为了在读到
+  // done / cancel 时给退款票据打信号，退款去掉后它只剩每 chunk 一次 promise 中转。
+  return new Response(stream, {
     status: 200,
     headers: {
       "content-type": record.content_type || "application/octet-stream",
@@ -181,35 +142,4 @@ async function handleStalePending(result, { db, env }) {
     return fail("上传未完成，链接已失效", 410);
   }
   return fail("文件正在准备中，请稍后再试", 409);
-}
-
-/**
- * 一次下载的"扣次票据"：完成则落定，未完成则退还。
- * 幂等，因为 cancel 与 signal abort 可能先后都触发。
- */
-function downloadTicket(db, code, waitUntil) {
-  let finished = false;
-  let refunded = false;
-
-  return {
-    complete() {
-      finished = true;
-    },
-    refundIfIncomplete() {
-      if (finished || refunded) return;
-      refunded = true;
-      const task = (async () => {
-        try {
-          await db.rpc("refund_download", { p_code: code });
-        } catch {
-          // 退还失败就把名额让给下一次请求：用户至多损失一次机会，
-          // 不会因此拿到不该拿的下载（失败的退款只会少退，不会多退）
-        }
-      })();
-      // 响应已经返回，必须把这件"事后动作"挂到 waitUntil，
-      // 否则函数一结束运行时可能直接把未完成的请求掐掉
-      if (typeof waitUntil === "function") waitUntil(task);
-      else void task;
-    },
-  };
 }

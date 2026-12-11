@@ -154,9 +154,9 @@ async function startDownload(info) {
   } catch (error) {
     btn.textContent = "下载文件";
     syncDownloadButton();
-    // 字节流中断时服务端会把这次名额退回来，所以别让用户以为自己已经损失了一次
+    // 扣次发生在返回流之前（并发下必须如此），所以中断也算用掉一次，不再退还
     msg.innerHTML = started
-      ? `<div class="alert alert-error">下载中断，本次不计入下载次数，可直接重试。</div>`
+      ? `<div class="alert alert-error">下载中断，可直接重试（传输中断也计入一次下载）。</div>`
       : `<div class="alert alert-error">${escapeHtml(error.message)}</div>`;
     // 提取码错了就选中旧值，直接覆盖输入即可，不用先手动删一遍
     if (!started && error.data?.requiresPasscode) passcodeInput?.select();
