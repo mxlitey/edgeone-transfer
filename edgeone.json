@@ -11,7 +11,7 @@
   "schedules": [
     {
       "name": "cleanup-expired",
-      "cron": "0 2 * * *",
+      "cron": "0 * * * *",
       "path": "/api/cron/cleanup",
       "method": "POST",
       "timezone": "Asia/Shanghai"

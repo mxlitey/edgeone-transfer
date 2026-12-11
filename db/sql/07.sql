@@ -1,4 +1,4 @@
--- schema.sql 第 7/7 段 · 共 21878 字符 · 源文件指纹 810aba92864d
+-- schema.sql 第 7/7 段 · 共 22001 字符 · 源文件指纹 b22b71225c87
 -- 由 db/split.mjs 生成，请勿直接修改；改 schema.sql 后执行 npm run db:split
 
 
@@ -42,21 +42,31 @@ end;
 $$;
 
 -- ------------------------------------------------------------
--- 批量版引用检查：一次问清这批 blob_key 里哪些还被别的记录引用。
--- 批内记录都要删，彼此不算"别的引用"，所以必须排除整批 id——
--- 否则秒传出来的共享记录会互相挡住，对象永远删不掉。
+-- 过期清理只删记录，不碰字节。
+--
+-- 一份字节可能被多条记录共用（秒传），"记录到期"不等于"字节无人使用"。
+-- 字节的生死只看 files.expires_at —— 它在上传、确认、延期三处都会被推到
+-- 所有引用者里最晚的那个时间。真正的回收由 cron 的孤儿对账按引用关系做，
+-- 那时才需要判断"还有没有人在指它"。
 -- ------------------------------------------------------------
-create or replace function public.transfer_shared_many(
-  p_blob_keys text[], p_exclude_ids uuid[] default null
-)
-returns text[]
-language sql
+create or replace function public.expire_transfers(p_limit integer default 300)
+returns integer
+language plpgsql
 security definer
 as $$
-  select coalesce(array_agg(distinct t.blob_key), '{}'::text[])
-    from public.transfers t
-   where t.blob_key = any(coalesce(p_blob_keys, '{}'::text[]))
-     and (p_exclude_ids is null or not (t.id = any(p_exclude_ids)));
+declare
+  v_removed integer := 0;
+begin
+  delete from public.transfers t
+   where t.id in (
+     select id from public.transfers
+      where expires_at <= now()
+      order by expires_at
+      limit greatest(coalesce(p_limit, 300), 1)
+   );
+  get diagnostics v_removed = row_count;
+  return v_removed;
+end;
 $$;
 
 -- 批量删记录 + 清文件行（对象已在调用方删过了）

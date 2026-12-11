@@ -63,16 +63,22 @@ export async function removeTransfer(db, store, row) {
   return { removed: Boolean(result?.ok), shared: Boolean(result?.shared ?? shared) };
 }
 
-/** 清理已过期（expires_at 已过）的记录 */
+/**
+ * 清理已过期（expires_at 已过）的分享记录。
+ *
+ * 只删记录，不碰字节：一份字节可能被多条记录共用（秒传），
+ * "记录到期"不等于"字节无人使用"。字节的生死只跟着 files.expires_at 走，
+ * 它在上传、确认、延期三处都会被推到所有引用者里最晚的那个时间，
+ * 真正的回收交给 runFullSweep 里的孤儿对账——那里才需要看引用关系。
+ */
 export async function sweepExpired(db, store, limit = BATCH) {
-  const { data } = await db
-    .from("transfers")
-    .select("id, blob_key")
-    .lte("expires_at", new Date().toISOString())
-    .neq("status", "deleted")
-    .limit(limit);
-
-  return removeTransfers(db, store, data || []);
+  const { data, error } = await db.rpc("expire_transfers", { p_limit: limit });
+  if (error) {
+    if (isMissingFunction(error)) return { scanned: 0, removed: 0, missing: true };
+    return { scanned: 0, removed: 0, reason: error.message };
+  }
+  const removed = Number(rpcValue(data)) || 0;
+  return { scanned: removed, removed };
 }
 
 /**
@@ -93,61 +99,30 @@ export async function sweepPending(db, store, pendingTtlSeconds, limit = BATCH) 
 }
 
 /**
- * 批量删除一批记录及其对象。
+ * 批量删除一批"字节独占"的记录及其对象。
  *
- * 相比逐条 removeTransfer，把"每条查一次引用"和"每条删一次记录"合并成两次 RPC：
- * 3N 次网络调用降到 N+2 次。对象删除本身没法合并（SDK 只接受单个 key），
- * 但它彼此独立，所以用有界并发跑——那一半耗时才是 cron 超时的主因。
+ * 只服务 pending 场景（取消上传、僵尸回收）：这些记录的 blob_key 都是 init
+ * 时新建的，秒传命中的记录直接落成 ready，所以不存在两条待删记录共用一份
+ * 字节的情况，不需要查引用。
  *
- * 不变式一个字都没放松：
- *   对象优先、记录兜底 —— 对象删失败的记录必须留着，否则对象失去索引、永远回收不到；
- *   共享字节只删记录 —— 同批记录彼此不算引用，但批外仍在引用的绝不能删对象。
+ * 已就绪的过期记录不走这里——它们只删记录，字节由 files.expires_at 管。
+ *
+ * 不变式：对象优先、记录兜底。对象删失败的记录必须留着，
+ * 否则对象失去索引，再也没有扫到它的机会。
  */
 export async function removeTransfers(db, store, rows) {
   const list = (rows || []).filter((row) => row && row.id);
-  const result = { scanned: list.length, removed: 0, files: 0, shared: 0, failed: [] };
+  const result = { scanned: list.length, removed: 0, files: 0, failed: [] };
   if (list.length === 0) return result;
 
-  const ids = list.map((row) => row.id);
   const keys = [...new Set(list.map((row) => row.blob_key).filter(Boolean))];
 
-  let sharedKeys = new Set();
-  if (keys.length > 0) {
-    const { data, error } = await db.rpc("transfer_shared_many", {
-      p_blob_keys: keys,
-      p_exclude_ids: ids,
-    });
-    if (error) {
-      if (isMissingFunction(error)) return { ...result, missing: true };
-      // 引用查不清就一条都不删：留垃圾只是占空间，删错了是数据丢失
-      result.failed = list.map((row) => ({
-        id: row.id,
-        reason: `引用检查失败：${error.message}`,
-      }));
-      return result;
-    }
-    // PostgREST 对 `returns text[]` 是**展开成多行**返回的（["k1","k2"]），
-    // 不是 [["k1","k2"]]。所以这里不能用 rpcValue —— 那会取到 data[0]，
-    // 也就是第一个字符串本身，Array.isArray 判假后 sharedKeys 永远是空集，
-    // 于是"别人的字节"被当成无人共用而删掉，链接变死链。
-    // 两种形态都兼容，宁可多写一行也不依赖上游序列化细节。
-    const rows_ = Array.isArray(data) ? data : [data];
-    sharedKeys = new Set(
-      rows_
-        .flatMap((entry) => (Array.isArray(entry) ? entry : [entry]))
-        .filter((entry) => typeof entry === "string" && entry),
-    );
-  }
-  result.shared = sharedKeys.size;
-
-  // 没有 key 的记录、以及字节仍被批外记录共用的，只删记录不碰对象。
-  // 剩下的按 key 分组：同批里秒传出来的多条记录指向同一个 blob_key，
-  // 只能删一次对象——按记录遍历会重复删同一个 key，第二次要么白跑一次调用，
-  // 要么在严格实现下报错、把这条记录误判为失败而留在库里。
+  // 按 key 分组：同一条字节只删一次。按记录遍历会重复删同一个 key，
+  // 第二次要么白跑一次调用，要么在严格实现下报错、把记录误判为失败留在库里。
   const byKey = new Map();
   const removable = [];
   for (const row of list) {
-    if (!row.blob_key || sharedKeys.has(row.blob_key)) {
+    if (!row.blob_key) {
       removable.push(row.id);
       continue;
     }
