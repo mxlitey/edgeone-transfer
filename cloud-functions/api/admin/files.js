@@ -18,10 +18,14 @@ export async function onRequest({ request, env }) {
   const db = getDb(env);
 
   try {
+    // 列表与统计并行：两者互不依赖，串起来只是白白多等一次往返。
     // 管理后台要看提取码明文（用户丢了提取码得能找回），MCP 与 v1 API 不给。
-    const result = await listTransfers(db, { page, pageSize, status, q, withPasscode: true });
-    const { data: rawStats } = await db.rpc("transfer_stats");
-    let stats = Array.isArray(rawStats) ? rawStats[0] : rawStats;
+    const [result, statsResult] = await Promise.all([
+      listTransfers(db, { page, pageSize, status, q, withPasscode: true }),
+      db.rpc("transfer_stats"),
+    ]);
+
+    let stats = Array.isArray(statsResult.data) ? statsResult.data[0] : statsResult.data;
 
     // 统计函数没重建过时不会返回 files：文件数与占用空间直接按文件元数据表算，
     // 免得"文件总数"退回去数分享条数（同一份内容分享三次不该算三个文件）。

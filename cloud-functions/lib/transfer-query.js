@@ -14,10 +14,12 @@ export function toPublicRow(row, { withPasscode = false } = {}) {
   };
 }
 
-// 关键词搜索两条查询各自的上限。临时中转的记录只活 24 小时，量级远小于这个数；
+// 关键词搜索单条查询的扫描上限。临时中转的记录只活 24 小时，量级远小于这个数；
 // 真到了要全表模糊搜的程度，该上 SQL 函数而不是在这里硬撑。
 const SEARCH_SCAN = 300;
 
+// 一次翻页只取当前页（range），不再把整张表拉进函数再切片。
+// 总数与当前页并行发出：两条请求各走一条连接，总耗时取决于慢的那条，而不是相加。
 export async function listTransfers(
   db,
   { page = 1, pageSize = 10, status = "", q = "", withPasscode = false } = {},
@@ -30,28 +32,30 @@ export async function listTransfers(
 
   const from = (page - 1) * pageSize;
 
+  const [rows, total] = await Promise.all([
+    fetchPage(db, { status, keyword, from, pageSize }),
+    fetchTotal(db, { status, keyword }),
+  ]);
+
+  return { items: rows.map(mapRow), total, page, pageSize };
+}
+
+async function fetchPage(db, { status, keyword, from, pageSize }) {
   if (!keyword) {
-    // select 的 count 选项这个客户端不认（返回的 total 恒为 0），
-    // 所以这里也走"取全量再切页"。记录只活 24 小时，量级可控。
-    let query = db.from("transfers").select("*");
+    let query = db.from("transfers").select("*").neq("status", "deleted");
     if (status) query = query.eq("status", status);
 
-    const { data, error } = await query.order("created_at", { ascending: false });
+    const { data, error } = await query
+      .order("created_at", { ascending: false })
+      .range(from, from + pageSize - 1);
     if (error) throw new Error(error.message);
-
-    const rows = data || [];
-    return {
-      items: rows.slice(from, from + pageSize).map(mapRow),
-      total: rows.length,
-      page,
-      pageSize,
-    };
+    return data || [];
   }
 
-  // data api 客户端没有 or()（调用直接抛 "query.or is not a function"），
+  // 客户端没有 or()（调用直接抛 "query.or is not a function"），
   // 所以按文件名和按短码拆成两条 ilike 查询，再在内存里合并去重、排序分页。
   const base = () => {
-    let query = db.from("transfers").select("*");
+    let query = db.from("transfers").select("*").neq("status", "deleted");
     if (status) query = query.eq("status", status);
     return query;
   };
@@ -70,20 +74,44 @@ export async function listTransfers(
     (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
   );
 
-  return {
-    items: rows.slice(from, from + pageSize).map(mapRow),
-    total: rows.length,
-    page,
-    pageSize,
+  return rows.slice(from, from + pageSize);
+}
+
+// 总数只回一个整数（transfer_count 函数）。迁移没执行时退回"只查 id 再数长度"：
+// 多传一点数据，但至少分页器不会显示 0。
+async function fetchTotal(db, { status, keyword }) {
+  const { data, error } = await db.rpc("transfer_count", {
+    p_status: status || "",
+    p_q: keyword || "",
+  });
+  if (!error) {
+    const value = Array.isArray(data) ? data[0] : data;
+    if (typeof value === "number") return value;
+  }
+
+  if (!keyword) {
+    let query = db.from("transfers").select("id").neq("status", "deleted");
+    if (status) query = query.eq("status", status);
+    const { data: rows } = await query;
+    return Array.isArray(rows) ? rows.length : 0;
+  }
+
+  const base = () => {
+    let query = db.from("transfers").select("id").neq("status", "deleted");
+    if (status) query = query.eq("status", status);
+    return query;
   };
+  const [byName, byCode] = await Promise.all([
+    base().ilike("file_name", `%${keyword}%`).limit(SEARCH_SCAN),
+    base().ilike("code", `%${keyword}%`).limit(SEARCH_SCAN),
+  ]);
+  const merged = new Set();
+  for (const row of [...(byName.data || []), ...(byCode.data || [])]) merged.add(row.id);
+  return merged.size;
 }
 
 export async function findTransfer(db, code) {
-  const { data, error } = await db
-    .from("transfers")
-    .select("*")
-    .eq("code", code)
-    .maybeSingle();
+  const { data, error } = await db.from("transfers").select("*").eq("code", code).maybeSingle();
   if (error) throw new Error(error.message);
   return data || null;
 }
