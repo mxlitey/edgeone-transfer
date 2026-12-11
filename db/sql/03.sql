@@ -1,4 +1,4 @@
--- schema.sql 第 3/8 段 · 共 22876 字符 · 源文件指纹 0c6f901802b6
+-- schema.sql 第 3/8 段 · 共 23552 字符 · 源文件指纹 c808dfa58b4f
 -- 由 db/split.mjs 生成，请勿直接修改；改 schema.sql 后执行 npm run db:split
 
 
@@ -75,13 +75,14 @@ begin
     end if;
   end if;
 
+  -- 这里是扣次的唯一闸门，也是"能不能下载"的最后一票：条件必须与
+  -- transfer_usable 完全一致，所以直接调它——并发下两个请求会在这里争同一行，
+  -- 后到的那个看到次数已涨上去，`not found` 退成 exhausted。
   update public.transfers t
      set download_count   = t.download_count + 1,
          last_download_at = now()
    where t.code = p_code
-     and t.status = 'ready'
-     and t.expires_at > now()
-     and t.download_count < t.max_downloads
+     and public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads)
   returning * into v_row;
 
   if not found then
@@ -99,30 +100,4 @@ begin
     )
   );
 end;
-$$;
-
--- ============================================================
--- 后台列表总数：只回一个整数，不把整张表拉进函数
--- 关键词同时匹配文件名与短码（SQL 里能用 or，应用侧的 or() 不可用）。
--- ============================================================
-create or replace function public.transfer_count(
-  p_status text default '',
-  p_q text default ''
-)
-returns integer
-language sql
-security definer
-as $$
-  select count(*)::integer
-    from public.transfers t
-   where t.status <> 'deleted'
-     and (
-       p_status is null or p_status = ''
-       -- 'ready' 不是直接取列值：真正的"可用"要就绪、没过期、次数还没用完。
-       -- 与 transfer_stats 和 /api/file/:code 三处保持同一判定，改一处就得三处同步。
-       or (p_status = 'ready' and t.status = 'ready' and t.expires_at > now()
-           and t.download_count < t.max_downloads)
-       or (p_status <> 'ready' and t.status = p_status)
-     )
-     and (p_q is null or p_q = '' or t.file_name ilike '%' || p_q || '%' or t.code ilike '%' || p_q || '%');
 $$;

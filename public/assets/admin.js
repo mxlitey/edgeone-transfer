@@ -169,7 +169,6 @@ function renderRows() {
           <td>${statusBadge(item)}</td>
           <td>
             <div class="actions">
-              <button class="btn btn-ghost btn-sm" data-action="extend">延期1天</button>
               <button class="btn btn-danger btn-sm" data-action="delete">删除</button>
             </div>
           </td>
@@ -221,22 +220,6 @@ rows.addEventListener("click", async (event) => {
       toast(error.message, "error");
     }
     return;
-  }
-
-  if (action === "extend") {
-    const base = Math.max(Date.now(), new Date(item?.expires_at || Date.now()).getTime());
-    const next = new Date(base + 24 * 3600 * 1000).toISOString();
-    try {
-      await api(`/api/admin/files/${id}`, {
-        method: "PATCH",
-        headers: authHeaders(),
-        body: { expiresAt: next },
-      });
-      toast("已延期 1 天", "success");
-      loadList();
-    } catch (error) {
-      toast(error.message, "error");
-    }
   }
 });
 

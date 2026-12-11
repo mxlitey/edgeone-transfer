@@ -1,4 +1,4 @@
--- schema.sql 第 2/8 段 · 共 22876 字符 · 源文件指纹 0c6f901802b6
+-- schema.sql 第 2/8 段 · 共 23552 字符 · 源文件指纹 c808dfa58b4f
 -- 由 db/split.mjs 生成，请勿直接修改；改 schema.sql 后执行 npm run db:split
 
 
@@ -76,4 +76,27 @@ begin
     'remaining', greatest(0, p_limit - v_count - 1), 'retryAfter', 0
   );
 end;
+$$;
+
+-- ============================================================
+-- 一条链接"此刻能不能下载"：就绪 + 没到期 + 次数还没用完
+--
+-- 三件事都在表达同一个事实，所以只允许有一个定义：统计的 ready、后台筛选的
+-- "可用"、下载接口的准入，全部调这里。之前这段条件散在四处内联，改一处忘另一处
+-- 就会立刻出现"统计说 0、筛选说 1"这种自相矛盾的读数。
+-- 用 stable 不用 immutable：结果依赖 now()。
+-- ============================================================
+create or replace function public.transfer_usable(
+  p_status text,
+  p_expires_at timestamptz,
+  p_download_count integer,
+  p_max_downloads integer
+)
+returns boolean
+language sql
+stable
+as $$
+  select p_status = 'ready'
+     and p_expires_at > now()
+     and p_download_count < p_max_downloads;
 $$;

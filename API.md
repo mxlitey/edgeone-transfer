@@ -171,7 +171,7 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 | GET | `/api/file/:code` | 查询元信息（不扣次数、不需提取码） |
 | POST | `/api/download/:code` | 校验提取码 + 原子扣次 + 流式下载 |
 | POST | `/api/admin/login` | 管理密码换令牌（12 小时） |
-| GET/PATCH/DELETE | `/api/admin/files`、`/api/admin/files/:id` | 后台列表与文件管理；列表额外返回提取码明文 `passcode`（仅管理端）。`PATCH` 只接受 `maxDownloads`、`expiresAt`、`note`，没有停用状态——删除才是唯一的下线方式 |
+| GET/PATCH/DELETE | `/api/admin/files`、`/api/admin/files/:id` | 后台列表与文件管理；列表额外返回提取码明文 `passcode`（仅管理端）。`PATCH` 只接受 `maxDownloads`、`note`（过期时间不可改，保留期由上传时定死），没有停用状态——删除才是唯一的下线方式 |
 | POST | `/api/cron/cleanup` | 定时回收，可配 `CRON_SECRET` 保护 |
 | POST | `/api/mcp` | 云端 MCP 端点 |
 

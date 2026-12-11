@@ -1,4 +1,4 @@
--- schema.sql 第 6/8 段 · 共 22876 字符 · 源文件指纹 0c6f901802b6
+-- schema.sql 第 6/8 段 · 共 23552 字符 · 源文件指纹 c808dfa58b4f
 -- 由 db/split.mjs 生成，请勿直接修改；改 schema.sql 后执行 npm run db:split
 
 
@@ -63,11 +63,11 @@ begin
    where t.status <> 'deleted'
      and (
        p_status is null or p_status = ''
-       -- 'ready' 不是直接取列值：真正的"可用"要就绪、没过期、次数还没用完。
-       -- 与 transfer_stats 和 /api/file/:code 三处保持同一判定，改一处就得三处同步。
-       or (p_status = 'ready' and t.status = 'ready' and t.expires_at > now()
-           and t.download_count < t.max_downloads)
-       or (p_status <> 'ready' and t.status = p_status)
+       or (p_status = 'ready'
+           and public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads))
+       or (p_status = 'unusable'
+           and not public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads))
+       or (p_status not in ('ready', 'unusable') and t.status = p_status)
      )
      and (v_q is null or t.file_name ilike '%' || v_q || '%' or t.code ilike '%' || v_q || '%');
 
@@ -81,11 +81,11 @@ begin
        where t.status <> 'deleted'
          and (
            p_status is null or p_status = ''
-           -- 'ready' 不是直接取列值：真正的"可用"要就绪、没过期、次数还没用完。
-           -- 与 transfer_stats 和 /api/file/:code 三处保持同一判定，改一处就得三处同步。
-           or (p_status = 'ready' and t.status = 'ready' and t.expires_at > now()
-               and t.download_count < t.max_downloads)
-           or (p_status <> 'ready' and t.status = p_status)
+           or (p_status = 'ready'
+               and public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads))
+           or (p_status = 'unusable'
+               and not public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads))
+           or (p_status not in ('ready', 'unusable') and t.status = p_status)
          )
          and (v_q is null or t.file_name ilike '%' || v_q || '%' or t.code ilike '%' || v_q || '%')
        order by t.created_at desc

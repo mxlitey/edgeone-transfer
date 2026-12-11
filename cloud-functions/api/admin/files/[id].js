@@ -55,13 +55,9 @@ async function updateFile({ request, env, id }) {
     patch.p_max_downloads = value;
   }
 
-  if (body.expiresAt != null) {
-    const ts = new Date(body.expiresAt).getTime();
-    if (!Number.isFinite(ts) || ts <= Date.now()) {
-      return fail("过期时间必须晚于当前时间");
-    }
-    patch.p_expires_at = new Date(ts).toISOString();
-  }
+  // 过期时间不可改：保留期由上传时定死（24h），延长它等于把一条本该消失的
+  // 链接续命，而 files.expires_at 只升不降的设计也依赖"到期时间只会由上传决定"。
+  // 传了 expiresAt 也不处理——patch 里没有它就等于没改，下面会回"没有可更新的字段"。
 
   if (body.note != null) {
     patch.p_note = String(body.note).slice(0, 200);
@@ -69,7 +65,7 @@ async function updateFile({ request, env, id }) {
 
   if (Object.keys(patch).length === 0) return fail("没有可更新的字段");
 
-  // 改字段 + 回读 + 推文件保留期，一次往返（原来是两次）
+  // 改字段 + 回读一次往返（延期功能去掉后，不再需要顺带推文件保留期）
   const { data, error } = await db.rpc("patch_transfer", { p_id: id, ...patch });
   if (error) {
     if (isMissingFunction(error)) return fail("服务正在升级，请稍后再试", 503);

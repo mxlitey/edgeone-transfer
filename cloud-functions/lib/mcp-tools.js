@@ -76,8 +76,9 @@ export const TOOLS = [
         pageSize: { type: "integer", minimum: 1, maximum: 50, description: "每页条数，默认 20" },
         status: {
           type: "string",
-          enum: ["pending", "ready", "disabled", "deleted"],
-          description: "按状态筛选，留空为全部",
+          enum: ["ready", "unusable", "pending", "disabled", "deleted"],
+          description:
+            "筛选。ready=此刻可下载（就绪且未过期且次数未用完），unusable=其余全部（两者互补，合起来即全部）；pending/disabled/deleted 按列值匹配，是原始状态",
         },
         q: { type: "string", description: "按文件名模糊搜索，或精确匹配短码" },
       },

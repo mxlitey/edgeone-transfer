@@ -177,6 +177,29 @@ end;
 $$;
 
 -- ============================================================
+-- 一条链接"此刻能不能下载"：就绪 + 没到期 + 次数还没用完
+--
+-- 三件事都在表达同一个事实，所以只允许有一个定义：统计的 ready、后台筛选的
+-- "可用"、下载接口的准入，全部调这里。之前这段条件散在四处内联，改一处忘另一处
+-- 就会立刻出现"统计说 0、筛选说 1"这种自相矛盾的读数。
+-- 用 stable 不用 immutable：结果依赖 now()。
+-- ============================================================
+create or replace function public.transfer_usable(
+  p_status text,
+  p_expires_at timestamptz,
+  p_download_count integer,
+  p_max_downloads integer
+)
+returns boolean
+language sql
+stable
+as $$
+  select p_status = 'ready'
+     and p_expires_at > now()
+     and p_download_count < p_max_downloads;
+$$;
+
+-- ============================================================
 -- 下载：校验提取码 + 限流 + 扣次，一次往返
 -- 原来应用侧要串行跑 6 次查询（读记录、两条限流的计数与写入、比对哈希、扣次），
 -- 每次都是边缘函数到数据库的一次 HTTPS 往返。这里把判断和扣次合并到数据库内部，
@@ -248,13 +271,14 @@ begin
     end if;
   end if;
 
+  -- 这里是扣次的唯一闸门，也是"能不能下载"的最后一票：条件必须与
+  -- transfer_usable 完全一致，所以直接调它——并发下两个请求会在这里争同一行，
+  -- 后到的那个看到次数已涨上去，`not found` 退成 exhausted。
   update public.transfers t
      set download_count   = t.download_count + 1,
          last_download_at = now()
    where t.code = p_code
-     and t.status = 'ready'
-     and t.expires_at > now()
-     and t.download_count < t.max_downloads
+     and public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads)
   returning * into v_row;
 
   if not found then
@@ -291,11 +315,13 @@ as $$
    where t.status <> 'deleted'
      and (
        p_status is null or p_status = ''
-       -- 'ready' 不是直接取列值：真正的"可用"要就绪、没过期、次数还没用完。
-       -- 与 transfer_stats 和 /api/file/:code 三处保持同一判定，改一处就得三处同步。
-       or (p_status = 'ready' and t.status = 'ready' and t.expires_at > now()
-           and t.download_count < t.max_downloads)
-       or (p_status <> 'ready' and t.status = p_status)
+       -- 可用 / 不可用是一对互补分区：两者合起来正好等于"全部"，数字可对账。
+       or (p_status = 'ready'
+           and public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads))
+       or (p_status = 'unusable'
+           and not public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads))
+       -- 其余取值仍按列值匹配，保留给 MCP 这类直接要 pending / disabled 的调用方
+       or (p_status not in ('ready', 'unusable') and t.status = p_status)
      )
      and (p_q is null or p_q = '' or t.file_name ilike '%' || p_q || '%' or t.code ilike '%' || p_q || '%');
 $$;
@@ -321,11 +347,10 @@ as $$
   select json_build_object(
     'files',   (select count(*) from public.files),
     'total',   (select count(*) from public.transfers where status <> 'deleted'),
-    -- "可下载"必须与 /api/file/:code 的判定一致：就绪、没过期、次数还没用完。
-    -- 少最后一条会把已耗尽的链接算成可下载，后台那个数字就会骗人。
-    'ready',   (select count(*) from public.transfers
-                 where status = 'ready' and expires_at > now()
-                   and download_count < max_downloads),
+    -- 可用判定统一走 transfer_usable，不要再在这里内联一份——
+    -- 统计与筛选描述的是同一件事，分散定义迟早发散。
+    'ready',   (select count(*) from public.transfers t
+                 where public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads)),
     'pending', (select count(*) from public.transfers where status = 'pending'),
     'expired', (select count(*) from public.transfers
                  where expires_at <= now() and status <> 'deleted'),
@@ -505,11 +530,11 @@ begin
    where t.status <> 'deleted'
      and (
        p_status is null or p_status = ''
-       -- 'ready' 不是直接取列值：真正的"可用"要就绪、没过期、次数还没用完。
-       -- 与 transfer_stats 和 /api/file/:code 三处保持同一判定，改一处就得三处同步。
-       or (p_status = 'ready' and t.status = 'ready' and t.expires_at > now()
-           and t.download_count < t.max_downloads)
-       or (p_status <> 'ready' and t.status = p_status)
+       or (p_status = 'ready'
+           and public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads))
+       or (p_status = 'unusable'
+           and not public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads))
+       or (p_status not in ('ready', 'unusable') and t.status = p_status)
      )
      and (v_q is null or t.file_name ilike '%' || v_q || '%' or t.code ilike '%' || v_q || '%');
 
@@ -523,11 +548,11 @@ begin
        where t.status <> 'deleted'
          and (
            p_status is null or p_status = ''
-           -- 'ready' 不是直接取列值：真正的"可用"要就绪、没过期、次数还没用完。
-           -- 与 transfer_stats 和 /api/file/:code 三处保持同一判定，改一处就得三处同步。
-           or (p_status = 'ready' and t.status = 'ready' and t.expires_at > now()
-               and t.download_count < t.max_downloads)
-           or (p_status <> 'ready' and t.status = p_status)
+           or (p_status = 'ready'
+               and public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads))
+           or (p_status = 'unusable'
+               and not public.transfer_usable(t.status, t.expires_at, t.download_count, t.max_downloads))
+           or (p_status not in ('ready', 'unusable') and t.status = p_status)
          )
          and (v_q is null or t.file_name ilike '%' || v_q || '%' or t.code ilike '%' || v_q || '%')
        order by t.created_at desc
@@ -542,13 +567,16 @@ end;
 $$;
 
 -- ------------------------------------------------------------
--- 后台改一条：改次数/延期/备注，顺手把文件保留期推上去
+-- 后台改一条：改次数/备注
 -- 传 null 表示这一项不改
+--
+-- 这里曾经还能改 expires_at（"延期一天"），已去掉：保留期由上传时定死，
+-- 延长它等于给一条本该消失的链接续命，而 files.expires_at 只升不降的
+-- 设计也建立在"到期时间只由上传决定"之上。
 -- ------------------------------------------------------------
 create or replace function public.patch_transfer(
   p_id uuid,
   p_max_downloads integer default null,
-  p_expires_at text default null,
   p_note text default null
 )
 returns json
@@ -557,24 +585,15 @@ security definer
 as $$
 declare
   v_row public.transfers;
-  v_at  timestamptz := nullif(btrim(coalesce(p_expires_at, '')), '')::timestamptz;
 begin
   update public.transfers t
      set max_downloads = coalesce(p_max_downloads, t.max_downloads),
-         expires_at    = coalesce(v_at, t.expires_at),
          note          = coalesce(p_note, t.note)
    where t.id = p_id
   returning * into v_row;
 
   if v_row.id is null then
     return json_build_object('ok', false, 'reason', 'not_found');
-  end if;
-
-  -- 延期后文件行的保留期要跟着往后走，否则分享还在、对象可能先被回收
-  if v_at is not null and v_row.file_id is not null then
-    update public.files f
-       set expires_at = v_at
-     where f.id = v_row.file_id and f.expires_at < v_at;
   end if;
 
   return json_build_object('ok', true, 'row', to_jsonb(v_row));
@@ -623,8 +642,8 @@ $$;
 -- 过期清理只删记录，不碰字节。
 --
 -- 一份字节可能被多条记录共用（秒传），"记录到期"不等于"字节无人使用"。
--- 字节的生死只看 files.expires_at —— 它在上传、确认、延期三处都会被推到
--- 所有引用者里最晚的那个时间。真正的回收由 cron 的孤儿对账按引用关系做，
+-- 字节的生死只看 files.expires_at —— 它在上传、确认两处都会被推到
+-- 所有引用者里最晚的那个时间（"延期一天"去掉后，就没有第三个推高它的入口了）。真正的回收由 cron 的孤儿对账按引用关系做，
 -- 那时才需要判断"还有没有人在指它"。
 -- ------------------------------------------------------------
 create or replace function public.expire_transfers(p_limit integer default 300)

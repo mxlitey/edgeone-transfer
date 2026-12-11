@@ -1,16 +1,19 @@
--- schema.sql 第 7/8 段 · 共 22876 字符 · 源文件指纹 0c6f901802b6
+-- schema.sql 第 7/8 段 · 共 23552 字符 · 源文件指纹 c808dfa58b4f
 -- 由 db/split.mjs 生成，请勿直接修改；改 schema.sql 后执行 npm run db:split
 
 
 
 -- ------------------------------------------------------------
--- 后台改一条：改次数/延期/备注，顺手把文件保留期推上去
+-- 后台改一条：改次数/备注
 -- 传 null 表示这一项不改
+--
+-- 这里曾经还能改 expires_at（"延期一天"），已去掉：保留期由上传时定死，
+-- 延长它等于给一条本该消失的链接续命，而 files.expires_at 只升不降的
+-- 设计也建立在"到期时间只由上传决定"之上。
 -- ------------------------------------------------------------
 create or replace function public.patch_transfer(
   p_id uuid,
   p_max_downloads integer default null,
-  p_expires_at text default null,
   p_note text default null
 )
 returns json
@@ -19,24 +22,15 @@ security definer
 as $$
 declare
   v_row public.transfers;
-  v_at  timestamptz := nullif(btrim(coalesce(p_expires_at, '')), '')::timestamptz;
 begin
   update public.transfers t
      set max_downloads = coalesce(p_max_downloads, t.max_downloads),
-         expires_at    = coalesce(v_at, t.expires_at),
          note          = coalesce(p_note, t.note)
    where t.id = p_id
   returning * into v_row;
 
   if v_row.id is null then
     return json_build_object('ok', false, 'reason', 'not_found');
-  end if;
-
-  -- 延期后文件行的保留期要跟着往后走，否则分享还在、对象可能先被回收
-  if v_at is not null and v_row.file_id is not null then
-    update public.files f
-       set expires_at = v_at
-     where f.id = v_row.file_id and f.expires_at < v_at;
   end if;
 
   return json_build_object('ok', true, 'row', to_jsonb(v_row));
@@ -85,8 +79,8 @@ $$;
 -- 过期清理只删记录，不碰字节。
 --
 -- 一份字节可能被多条记录共用（秒传），"记录到期"不等于"字节无人使用"。
--- 字节的生死只看 files.expires_at —— 它在上传、确认、延期三处都会被推到
--- 所有引用者里最晚的那个时间。真正的回收由 cron 的孤儿对账按引用关系做，
+-- 字节的生死只看 files.expires_at —— 它在上传、确认两处都会被推到
+-- 所有引用者里最晚的那个时间（"延期一天"去掉后，就没有第三个推高它的入口了）。真正的回收由 cron 的孤儿对账按引用关系做，
 -- 那时才需要判断"还有没有人在指它"。
 -- ------------------------------------------------------------
 create or replace function public.expire_transfers(p_limit integer default 300)
@@ -146,3 +140,10 @@ begin
   return json_build_object('ok', true, 'removed', v_removed, 'files', v_files);
 end;
 $$;
+
+-- ============================================================
+-- 数据访问策略
+-- 表默认仅服务端私钥可访问；浏览器一律走 Cloud Functions。
+-- 这里显式撤销匿名角色权限，避免误开放。
+-- ============================================================
+alter table public.transfers enable row level security;

@@ -68,8 +68,9 @@ export async function removeTransfer(db, store, row) {
  *
  * 只删记录，不碰字节：一份字节可能被多条记录共用（秒传），
  * "记录到期"不等于"字节无人使用"。字节的生死只跟着 files.expires_at 走，
- * 它在上传、确认、延期三处都会被推到所有引用者里最晚的那个时间，
- * 真正的回收交给 runFullSweep 里的孤儿对账——那里才需要看引用关系。
+ * 它在上传、确认两处会被推到所有引用者里最晚的那个时间（"延期一天"去掉后
+ * 没有第三个入口），真正的回收交给 runFullSweep 里的孤儿对账——那里才需要
+ * 看引用关系。
  */
 export async function sweepExpired(db, store, limit = BATCH) {
   const { data, error } = await db.rpc("expire_transfers", { p_limit: limit });
