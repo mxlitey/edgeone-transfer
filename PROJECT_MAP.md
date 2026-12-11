@@ -1,0 +1,317 @@
+# 项目地图
+
+> 这个文件描述**项目当前的状态**，不是历史记录。改动代码时请同步更新它。
+> 想快速上手、只想读一个文件就动手改代码，读这一份就够；变更历史见 [`CHANGELOG.md`](./CHANGELOG.md)，架构与部署见 [`README.md`](./README.md)。
+
+## 1. 一页速览
+
+一次性文件分享服务。上传 → 拿短链 `/d/<code>` → 到期自动消失。
+
+| 层 | 技术 | 说明 |
+|---|---|---|
+| 静态站点 | `public/` 下的纯 HTML + ES Module | 无构建步骤，直接由平台托管 |
+| 边缘函数 | EdgeOne Makers Cloud Functions（Node 运行时） | `cloud-functions/api/**`，文件路径即路由 |
+| 对象存储 | EdgeOne Blob | 预签名 URL 直传，字节**从不**经过函数 |
+| 数据库 | PostgreSQL + PostgREST（`MY_PG_URL` 是 `https://.../rest/v1`） | 业务逻辑大量下沉到库函数 |
+| 定时任务 | `edgeone.json` 的 `schedules` | 每天一次全量回收 |
+
+两条必须记住的链路：
+
+```
+上传：浏览器 ──POST /api/upload/init──▶ 函数 ──rpc begin_upload──▶ PG
+      浏览器 ──PUT 预签名URL──────────▶ Blob（字节走这条）
+      浏览器 ──POST /api/upload/confirm─▶ 函数 ──store.list 验对象──▶ Blob
+                                        └──rpc confirm_upload──▶ PG
+
+下载：浏览器 ──POST /api/download/:code─▶ 函数 ──rpc request_download（校验+扣次）──▶ PG
+                                        └──store.get(stream)──▶ Blob ──▶ 响应流
+```
+
+核心数据流约束：**文件字节只在浏览器与 Blob 之间流动**，函数只搬元数据和流式代理下载。所以 25MB 上限与 Cloud Functions 6MB 请求体限制互不影响。
+
+## 2. 目录与文件职责
+
+```
+edgeone-transfer/
+├── edgeone.json              部署配置：outputDirectory、maxDuration、rewrites、定时任务
+├── package.json              脚本：dev / deploy / check / db:split / db:check
+├── db/
+│   ├── schema.sql            ★ 建表 + 全部库函数的唯一来源
+│   ├── split.mjs             切分器：schema.sql → db/sql/01..08.sql，并做指纹校验
+│   └── sql/01..08.sql        生成物，控制台按序执行；不要手改
+├── cloud-functions/
+│   ├── api/                  路由层，文件路径 = URL
+│   └── lib/                  公共模块，无路由
+├── public/                   静态站点
+└── .edgeone/                 平台生成的 project.json / routes.json（routes.json 不要提交前手改）
+```
+
+`.env` 只在本地/部署使用，不进版本库；变量清单见 README 的「配置环境变量」。
+
+## 3. 数据模型
+
+三张表，全部开启 RLS 且**不加任何 policy**——即 anon / authenticated 全拒，只有服务端 secret key 可访问。浏览器一律走 Cloud Functions。
+
+### `files` — 一个 Blob 一行（文件本身）
+
+| 字段 | 类型 | 语义 |
+|---|---|---|
+| `id` | uuid PK | |
+| `blob_key` | text unique | Blob 对象键，形如 `files/<uuid>` |
+| `content_hash` | text | 浏览器算的 sha256，用于秒传 |
+| `content_type` / `size_bytes` | | 文件属性 |
+| `expires_at` | timestamptz | **字节的生死线**，只升不降 |
+| `created_at` / `uploader_ip` | | |
+
+唯一索引 `files_hash_size_idx (content_hash, size_bytes) where content_hash is not null`——同内容只允许登记一次，并发插入由它裁决。
+
+### `transfers` — 一条分享记录
+
+| 字段 | 语义 |
+|---|---|
+| `code` | 短码，unique，出现在 `/d/<code>` |
+| `file_id` | → `files.id`（`on delete set null`） |
+| `blob_key` | 冗余一份，删除时不必 join |
+| `file_name` / `content_type` / `size_bytes` | 展示用的副本 |
+| `status` | `pending` / `ready` / `disabled` / `deleted`（check 约束） |
+| `passcode_hash` / `passcode_plain` | 哈希用于校验；明文只给管理后台回看，不进 URL |
+| `max_downloads` | 1–10（check 约束） |
+| `download_count` | 已**发起**的下载次数 |
+| `expires_at` | 记录的生死线，固定上传时刻 + 24h |
+| `last_download_at` / `uploader_ip` / `note` | |
+
+### `rate_limit_events` — 滑动窗口计数
+
+`bucket` + `created_at`，由 `hit_rate_limit()` 写入并顺手清出窗事件；cron 删 2 天前的行。
+
+### 关键不变量
+
+1. **`files.expires_at` 只升不降，且只由"上传"决定**（`begin_upload` / `confirm_upload` 两处，都带 `where ... <` 条件）。没有任何后台入口能改它——「延期一天」已移除。
+2. **`expires_at` 只管记录，不管字节。** 记录到期删记录，字节要等没人引用且过了 `files.expires_at` 才回收。
+3. **`download_count` 是"发起过几次"**，不是"送达几次"。扣次在返回流之前，中断不退。
+4. **`status='deleted'` 实际从不写入**：删除走的是物理 `delete`。这个枚举值保留在 check 约束里，`drop_transfer` 之后不存在 `deleted` 行。
+
+## 4. 库函数（`db/schema.sql`）
+
+14 个函数。**`transfer_usable` 是"能不能下载"的唯一权威定义**，任何地方要判断可用性都必须调它。
+
+| 函数 | 语言 | 作用 | 调用方 |
+|---|---|---|---|
+| `transfer_usable(status, expires_at, download_count, max_downloads)` | sql / stable | 就绪 + 没到期 + 次数未用完 | `request_download`、`transfer_stats`、`admin_transfers_page`(×2)、`transfer_count` |
+| `request_download(code, passcode_hash, ip, ip_limit, code_limit, window)` | plpgsql | 读记录 + 判状态 + 校验提取码 + 两道限流 + 原子扣次，返回 `{ok, reason}` 或 `{ok, row}` | `api/download/[code].js` |
+| `begin_upload(code, blob_key, file_name, content_type, size_bytes, hash, passcode_hash, passcode_plain, max_downloads, ttl_seconds, uploader_ip, rate_bucket, rate_limit, window)` | plpgsql | 限流 → 内容去重（秒传）→ 登记 files → 建 transfers；返回 `{ok, code, blob_key, file_id, deduped}` | `api/upload/init.js`、`lib/mcp-tools.js`（复用 init 的 handle） |
+| `confirm_upload(code, size_bytes)` | plpgsql | `pending` → `ready`，并把 files 保留期推到该记录的 `expires_at` | `api/upload/confirm.js`、`lib/mcp-tools.js` |
+| `admin_transfers_page(page, page_size, status, q)` | plpgsql | 当页 + 总数 + 统计，一次往返 | `lib/transfer-query.js → listTransfers` |
+| `patch_transfer(id, max_downloads, note)` | plpgsql | 后台改单条（**不能改 expires_at**） | `api/admin/files/[id].js` |
+| `transfer_stats()` | sql | 后台四个统计卡：`files` / `total` / `ready` / `pending` / `expired` / `bytes` | 仅 `admin_transfers_page` 内部 |
+| `hit_rate_limit(bucket, limit, window)` | plpgsql | 滑动窗口计数，返回 `{allowed, remaining, retryAfter}` | `lib/rate.js`（管理登录）、`begin_upload`、`request_download` 内部 |
+| `transfer_shared(blob_key, exclude_id)` | sql | 这个 Blob 还有没有别的记录在指 | `lib/gc.js → removeTransfer` |
+| `drop_transfer(id, blob_key)` | plpgsql | 删记录 + 无引用时删 files 行（对象已由调用方先删） | `lib/gc.js → removeTransfer` |
+| `expire_transfers(limit)` | plpgsql | 批量删过期记录（只删记录） | `lib/gc.js → sweepExpired` |
+| `drop_transfers(ids[], blob_keys[])` | plpgsql | 批量删记录 + 清无引用 files 行 | `lib/gc.js → removeTransfers` |
+| `transfer_count(status, q)` | sql | 只回一个整数总数 | **无调用方**（见 §12） |
+| `claim_download(code, passcode_hash)` | plpgsql | 旧的扣次函数，已被 `request_download` 取代 | **无调用方**（见 §12） |
+
+另有 `drop function if exists public.refund_download(text);`——退款通道已取消，保留这句是为了把已部署过的库清干净。
+
+### 分段落点
+
+`db/sql/` 按控制台单次执行长度上限（约 4000 字符）切分，切点跟着函数大小漂移，所以**不要记"第几段是哪个函数"**，改了 `schema.sql` 就 `npm run db:split` 重新看。当前最大单条是 `begin_upload`（约 3.8k 字符），接近上限；再往里加代码要留意它会撞线。
+
+## 5. HTTP 接口
+
+路由 = 文件路径。所有接口都在 `cloud-functions/api/` 下。
+
+| 方法 | 路径 | 实现 | 鉴权 | 作用 |
+|---|---|---|---|---|
+| POST | `/api/upload/init` | `upload/init.js` | 无（IP 限流 10 次/10 分钟） | 校验参数 → `begin_upload` → 须签发预签名上传地址；秒传命中则不签发 |
+| PUT | `<uploadUrl>` | — | 预签名 URL 自带 | 字节直传 Blob，不经过函数 |
+| POST | `/api/upload/confirm` | `upload/confirm.js` | 无（凭短码） | 校验 `size` → `store.list` 验对象存在 → `confirm_upload` |
+| POST | `/api/upload/abort` | `upload/abort.js` | 无（凭短码） | 主动中止，立即回收记录与对象 |
+| GET | `/api/file/:code` | `file/[code].js` | 无 | 查元信息，**不扣次数、不需提取码**；`pending` 超时会顺手回收并回 410 |
+| POST | `/api/download/:code` | `download/[code].js` | 无（提取码 + 两道限流） | `request_download` 扣次 → `store.get(stream)` → 直接 `new Response(stream)` |
+| POST | `/api/admin/login` | `admin/login.js` | 密码 | 换 12 小时管理令牌（5 次/15 分钟/IP） |
+| GET | `/api/admin/files` | `admin/files.js` | `Bearer` 管理令牌 | 后台列表，参数 `page` / `pageSize`(≤50) / `status` / `q` |
+| PATCH | `/api/admin/files/:id` | `admin/files/[id].js` | `Bearer` | 只接受 `maxDownloads`(1–10) / `note`(≤200) |
+| DELETE | `/api/admin/files/:id` | 同上 | `Bearer` | 删对象 → 删记录（顺序不可反） |
+| POST | `/api/cron/cleanup` | `cron/cleanup.js` | 配了 `CRON_SECRET` 才校验 `x-cron-secret` | 全量回收 + 清限流日志 |
+| POST | `/api/mcp` | `mcp.js` | 可选 `X-API-Key` | MCP Streamable HTTP，无状态 |
+
+### 关键契约
+
+**`POST /api/upload/init`** 返回 `{ code, blobKey, deduped, uploadUrl, expiresAt, uploadExpiresAt, maxDownloads, passcode, shareUrl }`。`deduped=true` 时 `uploadUrl` 为 `null`，客户端直接跳到结果页。请求体里 `passcode` 只接受布尔值——提取码由服务端生成，不接受自定义值。
+
+**`POST /api/download/:code`** 成功时是 `200` + 字节流，响应头带 `x-downloads-remaining`、`content-disposition`（`filename*=UTF-8''`）、`cache-control: no-store`。失败一律 JSON：
+
+| 状态码 | `reason` | 含义 |
+|---|---|---|
+| 403 | `bad_passcode` | 提取码错误（响应体带 `requiresPasscode: true`） |
+| 404 | `not_found` | 短码不存在或已删除 |
+| 409 | `pending` | 上传未完成 |
+| 410 | `expired` / `disabled` / `exhausted` | 已过期 / 已停用 / 次数用完 |
+| 429 | `rate_ip` / `rate_code` | 触发限流 |
+
+形状不合法的提取码在函数外就被拒（403），**一次库都不查**。
+
+**`GET /api/admin/files`** 返回 `{ items, total, page, pageSize, stats }`。每个 item 由 `toPublicRow()` 整形：`passcode_hash` / `passcode_plain` 被剥离，补 `hasPasscode`、`remainingDownloads`、`expired`、`usable`，管理端额外带 `passcode`（明文）。
+
+**`GET /api/file/:code`** 返回 `{ code, status, fileName, contentType, size, needsPasscode, maxDownloads, remainingDownloads, expiresAt, expired, downloadable }`。`downloadable` 就是 `isUsable(row)`。
+
+## 6. `cloud-functions/lib/` 模块
+
+| 文件 | 导出 | 职责 | 被谁引用 |
+|---|---|---|---|
+| `config.js` | `getConfig(env)` | 常量与配置：25MB、24h、上传 URL 15 分钟、pending 窗口 +5 分钟、API Keys 解析 | 几乎所有 api |
+| `db.js` | `getDb` `rpcValue` `isMissingFunction` | PostgREST 客户端；RPC 返回有时是数组有时是对象，`rpcValue` 统一取出；`isMissingFunction` 识别 PGRST202 | 全部 |
+| `blob.js` | `getBlobStore` | Blob 存储实例（命名空间默认 `transfers`） | init/confirm/download/file/cron/gc |
+| `http.js` | `json` `fail` `readJson` `getIp` `methodNotAllowed` `originOf` | 响应与请求工具；`originOf` 决定分享链接域名（优先边缘透传 origin，其次 `APP_BASE_URL`） | 全部 api |
+| `security.js` | `randomCode` `randomPasscode` `normalizePasscode` `isPasscodeShape` `hashCode` `safeEqual` `signAdminToken` `verifyAdminToken` `requireAdmin` `PASSCODE_LENGTH` | 短码/提取码生成、哈希（pepper = `ADMIN_TOKEN_SECRET` 或 `ADMIN_PASSWORD`）、管理令牌 | 各 api |
+| `rate.js` | `hitRateLimit(db, bucket, limit, window)` | 包一层 `hit_rate_limit`；**库异常时降级放行**（`degraded: true`），不把限流变成可用性单点 | `admin/login.js` |
+| `auth.js` | `readApiKey` `resolveAuth` `fingerprint` | MCP 的 API Key 解析；无 Key 也可用（受限） | `mcp.js`、`mcp-tools.js` |
+| `gc.js` | `removeTransfer` `sweepExpired` `sweepPending` `removeTransfers` `sweepOrphans` `runFullSweep` `makeStore` | 回收：单条删除（对象优先）、过期/僵尸/孤儿清理 | `admin/files/[id].js`、`download`、`file`、`upload/abort`、`upload/confirm`（清理）、`mcp-tools`、`cron/cleanup` |
+| `files.js` | `newBlobKey` `sweepOrphanFiles` | 生成 `files/<uuid>` 键；回收"无引用且过了 `files.expires_at`"的文件行 | `upload/init.js`、`gc.js` |
+| `concurrency.js` | `forEachLimit` `DELETE_CONCURRENCY` | 并发池，对象删除按 8 并发 | `files.js`、`gc.js` |
+| `transfer-query.js` | `isUsable` `toPublicRow` `listTransfers` `findTransfer` | 后台与 MCP 共用的查询/整形层。`isUsable` 是 `transfer_usable` 的 JS 镜像 | `admin/files.js`、`admin/files/[id].js`、`file/[code].js`、`mcp-tools.js` |
+| `mcp-tools.js` | `TOOLS` `toolsFor` `callTool` | MCP 五个工具的定义与实现 | `api/mcp.js` |
+
+`makeStore(env)` 目前无调用方（`gc.js` 内部遗留），见 §12。
+
+**`isUsable` 与 `transfer_usable` 必须同步改。** 库端是权威（统计、筛选、扣次闸门都调它），JS 端只在"只拿到一行数据、发不出 rpc"的地方用（`/api/file/:code` 的 `downloadable`）。改判定条件时两处一起改。
+
+## 7. 前端
+
+| 页面 | 文件 | 脚本 | 作用 |
+|---|---|---|---|
+| `/` | `index.html` | `assets/upload.js` | 选文件 → 浏览器算 sha256 → `init` → 直传 → `confirm` → 结果页 |
+| `/d/:code` | `d.html`（rewrite） | `assets/transfer.js` | 查元信息 → 输入提取码 → `POST /api/download/:code` → `blob` → `<a download>` |
+| `/admin` `/admin/` | `admin.html`（rewrite） | `assets/admin.js` | 登录、列表、筛选、改次数、删除 |
+
+共享资源：
+
+| 文件 | 内容 |
+|---|---|
+| `assets/common.js` | `$` `$$` `formatBytes` `formatDate` `relativeTime` `api()` `copyText` `toast` `escapeHtml` `filenameFromDisposition` |
+| `assets/hash.js` | sha256：优先 Web Crypto，http 环境下退回纯 JS 实现 |
+| `assets/history.js` | 本地上传记录，`localStorage["edgeone_transfer_history"]`（上限 50 条）；`shareTextOf()` 拼分享文案 |
+| `assets/style.css` | 全站样式 |
+
+前端存储键：
+
+- `sessionStorage["edgeone_transfer_admin_token"]` — 管理令牌，关标签页即失效
+- `localStorage["edgeone_transfer_history"]` — 上传记录，**只在浏览器**，服务端不存
+
+页面约定：
+
+- 提取码未填满 4 位时下载按钮保持 `disabled`，避免白跑一次请求。
+- 上传成功后页面高度不跳；已选文件放在上传框内。
+- 后台顶栏的「管理」在登录后变成「退出」（`admin.js` 的 `syncNav()`），工具栏里不再有第二个退出按钮。
+
+## 8. 回收与定时任务
+
+四条通道，前三条保及时性，cron 兜底：
+
+| 通道 | 触发 | 实现 |
+|---|---|---|
+| 即时回收 | 前端取消或上传失败 → `POST /api/upload/abort` | `removeTransfer` |
+| 惰性清理 | 访问 `pending` 且超过 `PENDING_TTL` 的链接 | `file/[code].js` 里 `removeTransfer` 后回 410 |
+| 搭车清理 | 每次新上传时并行清 3 条僵尸 | `upload/init.js` 调 `sweepPending` |
+| 全量对账 | 每天 `0 2 * * *`（Asia/Shanghai）→ `POST /api/cron/cleanup` | `runFullSweep` |
+
+`runFullSweep` 依次跑 `sweepExpired` → `sweepPending` → `sweepOrphanFiles` → `sweepOrphans`，返回：
+
+```json
+{ "ok": true,
+  "expired": { "scanned": 0, "removed": 0 },
+  "pending": { "scanned": 0, "removed": 0 },
+  "files":   { "scanned": 0, "removed": 0 },
+  "orphans": { "skipped": false, "scanned": 0, "deleted": 0, "failed": [], "activeKeys": 0 },
+  "missing": false,
+  "removed": 0,
+  "cleaned": 0 }
+```
+
+- `missing: true` → 批量函数没装，`cleanup.js` 回 **503** 而不是 `ok:true`。"今天没有过期记录"和"清理整体失效"必须能区分。
+- `cleaned` 是"记录 + 文件行 + 孤儿对象"的混合计数，**单位不同，不是释放字节数**。
+- `sweepOrphans` 在索引读不出来或索引为空时跳过删除——空集合会被当成"全部是孤儿"。
+
+## 9. 往返账本（性能）
+
+PostgREST 每次调用 = 一次 HTTPS 往返，边缘到库跨区域，延迟随次数线性叠加。所以"读—判—写"能在一个事务里做完的都写成了库函数。
+
+| 库函数 | 替代往返 | 说明 |
+|---|---|---|
+| `begin_upload` | 7 → **1** | 限流、去重、登记文件、建记录 |
+| `request_download` | 3–6 → **1** | 判状态、验提取码、两道限流、原子扣次 |
+| `admin_transfers_page` | 3 → **1** | 当页 + 总数 + 统计 |
+| `patch_transfer` | 2 → **1** | 改字段 + 回读 |
+| `hit_rate_limit` | 2 → **1** | 计数与写入同一条语句 |
+| `transfer_shared` + `drop_transfer` | 4 → **2** | 中间必须夹一次 Blob 删对象 |
+| `drop_transfers` | 3N → **N+2** | 对象删除按 key 去重后 8 并发 |
+| `expire_transfers` | N → **1** | 只删记录 |
+
+压不下去的两处是平台边界（库看不见对象存储）：confirm 要 `store.list` 验对象（2 次），删除要先删对象再删记录（2 次）。
+
+`cron` 的 `BATCH=300`：逐条串行时 300 × 约 0.9s ≈ 270s，会越过 `maxDuration` 120s 被硬杀在中途，留下"记录还在、对象已删"的鬼记录。并发是必需的，不是优化。
+
+## 10. 不变量与平台陷阱
+
+**「能不能下载」只有一个定义。** 库端 `transfer_usable`，JS 端 `isUsable` 镜像。历史上这段条件被内联过四份，导致过"统计说 0、筛选说 1、徽章说可用"三处互相矛盾。新增任何需要判断可用性的地方，调它们，不要重写条件。
+
+**推送前必须 `npm run check`。** 它跑的是 `edgeone makers generate-routes`，会校验套餐约束。`edgeone validate` 只查 JSON 结构，**不查套餐限制**——拿它当构建预演会漏掉真正的拦截点。
+
+**免费套餐 cron 最短间隔 86400 秒。** 写成 `0 * * * *` 会让构建在 schedule 校验处中止：静态文件照发，但 `routes.json` 不生成，**云函数与 rewrite 一起消失**。表现不是 5xx，而是"页面正常、每个 `/api/*` 返回首页 HTML"。
+
+**升级顺序：先跑 SQL，再推代码。** 接口只走库函数，函数缺失就 503，没有降级分支。反序的代价是用户在窗口期看到"服务正在升级"。
+
+**Provider 为 `Github` 的项目不能用 CLI 直接部署。** `edgeone makers deploy` 会报 `This project type does not support direct folder or zip file deployment`，只能推 `main` 触发构建（约 1–2 分钟生效）。
+
+**验证线上是哪一版**：比对静态资源 md5（`curl <站点>/assets/admin.js | md5sum` 对本地），比等构建日志快。若静态是新的但接口异常，先怀疑 `routes.json` 没生成。
+
+**删除顺序不能反。** 记录是对象的唯一索引，先删记录会让对象失去索引、永远回收不到。
+
+**`new Response(stream)` 在 Node 运行时可用**，Blob 的流可以直接当 body，不需要包装层（当初包装是为了监听中断退次，退款移除后那层就多余了）。
+
+**给 `files.expires_at` 加新入口要谨慎。** 只升不降的写法（`where f.expires_at < v_xxx`）是所有共享判断成立的前提；一旦允许下调，`sweepOrphanFiles` 的闸门就失去意义。
+
+**切分器按字符计、`wc` 按字节计。** 中文 3 字节/字，一段报 4100 字符时 `wc -c` 会是 4800+ 字节，别拿字节数去比 4000。
+
+## 11. 常见改动怎么落
+
+**改数据库逻辑**
+
+1. 只改 `db/schema.sql`（唯一来源），不要动 `db/sql/`。
+2. `npm run db:split` → `npm run db:check`。
+3. 在控制台按 `01 → 08` 顺序执行（全部 `create or replace`，可整段重跑）。
+4. 再推送代码。
+
+**加一个接口**
+
+1. 在 `cloud-functions/api/` 下按路径建文件，导出 `onRequest({ request, params, env })`。
+2. 用 `lib/http.js` 的 `json` / `fail` / `readJson`，不要自己拼 `Response`。
+3. 需要多步读写的，先看能不能下沉成一个库函数（见 §9），别在函数里串行发多次 rpc。
+4. 更新本文件 §5 与 `API.md`。
+
+**改前端**
+
+无构建步骤，直接改 `public/` 下的文件；共享工具放 `common.js`，别在页面脚本里重复实现格式化/请求。
+
+## 12. 已知遗留
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| `public.claim_download`（库函数） | 无调用方 | 被 `request_download` 取代后留下的旧扣次函数。留着无害，但它是第二个"扣次入口"——日后误调会把 `download_count` 加错，建议下次跑 SQL 时连同 `drop function` 一起清掉 |
+| `public.transfer_count`（库函数） | 无调用方 | 列表总数已并入 `admin_transfers_page`，这个只回整数的函数没有调用方 |
+| `makeStore`（`lib/gc.js`） | 无调用方 | 早期封装，实际都用 `getBlobStore` |
+| `transfers.status = 'deleted'` | 从不写入 | 删除是物理 `delete`；枚举值仅存于 check 约束。多处查询里保留 `status <> 'deleted'` 是防御性写法 |
+| `db/sql/` 段边界 | 随函数大小漂移 | 不要引用"第 N 段"，改完重新切 |
+
+## 13. 相关文档
+
+| 文件 | 什么时候读 |
+|---|---|
+| [`README.md`](./README.md) | 想部署、想了解它是什么 |
+| [`API.md`](./API.md) | 要接 MCP 客户端、写调用脚本、看请求/响应字段 |
+| [`CHANGELOG.md`](./CHANGELOG.md) | 想知道某个设计为什么被改掉 |
+| 本文件 | 要改代码，想知道改哪里、会影响谁 |
+
+**改代码时请同步更新本文件。** 最容易过期的几处：§4 函数调用方、§5 接口契约、§6 模块引用关系、§12 已知遗留。

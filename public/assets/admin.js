@@ -5,8 +5,26 @@ const TOKEN_KEY = "edgeone_transfer_admin_token";
 const loginView = $("#loginView");
 const adminView = $("#adminView");
 const rows = $("#rows");
+const navAuth = $("#navAuth");
 
 const state = { page: 1, pageSize: 10, total: 0, items: [] };
+
+// 右上角那个位置既是入口也是出口：登录后「管理」变成「退出」，
+// 未登录时仍是跳到本页的普通链接。这样工具栏里就不必再放一个退出按钮——
+// 同一个动作在两个地方各摆一个，只会让人猜哪个才是真的。
+let loggedIn = false;
+
+function syncNav() {
+  navAuth.textContent = loggedIn ? "退出" : "管理";
+  navAuth.setAttribute("href", loggedIn ? "#" : "/admin");
+  navAuth.setAttribute("title", loggedIn ? "退出登录" : "进入管理后台");
+}
+
+navAuth.addEventListener("click", (event) => {
+  if (!loggedIn) return;
+  event.preventDefault();
+  logout();
+});
 
 function token() {
   return sessionStorage.getItem(TOKEN_KEY) || "";
@@ -43,19 +61,22 @@ async function login() {
 }
 
 async function enterAdmin() {
+  loggedIn = true;
+  syncNav();
   loginView.hidden = true;
   adminView.hidden = false;
   await loadList();
 }
 
 function logout() {
+  loggedIn = false;
+  syncNav();
   sessionStorage.removeItem(TOKEN_KEY);
   adminView.hidden = true;
   loginView.hidden = false;
   $("#password").value = "";
 }
 
-$("#logout").addEventListener("click", logout);
 $("#refresh").addEventListener("click", () => loadList());
 $("#prev").addEventListener("click", () => {
   if (state.page > 1) {
