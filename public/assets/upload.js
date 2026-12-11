@@ -60,6 +60,8 @@ function pickFile(file) {
     return;
   }
   selectedFile = file;
+  // 文件信息直接长在上传框里，框体收缩成一行，页面高度不变
+  dropZone.classList.add("has-file");
   preview.innerHTML = `
     <div class="file-row">
       <div class="file-ic">
@@ -81,6 +83,7 @@ function pickFile(file) {
     selectedFile = null;
     fileInput.value = "";
     preview.innerHTML = "";
+    dropZone.classList.remove("has-file");
     submitBtn.disabled = true;
   });
   submitBtn.disabled = false;

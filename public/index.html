@@ -24,15 +24,16 @@
   <div class="card" id="panel">
     <div style="padding:24px">
       <div class="drop" id="drop">
-        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M20 16v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2"/>
-        </svg>
-        <div class="drop-title">拖拽文件到这里，或点击选择</div>
-        <div class="drop-sub">单文件 ≤ 25MB</div>
+        <div class="drop-hint">
+          <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M20 16v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2"/>
+          </svg>
+          <div class="drop-title">拖拽文件到这里，或点击选择</div>
+          <div class="drop-sub">单文件 ≤ 25MB</div>
+        </div>
+        <div id="filePreview"></div>
         <input type="file" id="fileInput" hidden>
       </div>
-
-      <div id="filePreview"></div>
 
       <div class="options">
         <div class="field">
