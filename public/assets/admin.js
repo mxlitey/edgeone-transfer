@@ -125,12 +125,12 @@ function renderStats(raw) {
 
 function statusBadge(item) {
   if (item.expired && item.status !== "deleted") return `<span class="badge badge-red">已过期</span>`;
-  // 次数用完同样不可下载。还挂"可用"会与"当前可下载"的统计、以及状态筛选的
-  // "可用"口径自相矛盾——三处都在表达同一件事，徽章不能单独撒谎。
-  if (item.status === "ready" && item.remainingDownloads <= 0) {
-    return `<span class="badge badge-red">已用完</span>`;
-  }
-  if (item.status === "ready") return `<span class="badge badge-green">可用</span>`;
+  // 徽章不再自己算条件：usable 由服务端按库里的 transfer_usable 给（就绪 + 没到期
+  // + 次数没用完），这里只负责翻译成人话。自己算一遍的话，"可用"的筛选、
+  // "当前可下载"的统计、这里的绿标就会各说各话。
+  if (item.usable) return `<span class="badge badge-green">可用</span>`;
+  // 走到这里且仍是 ready，只可能是次数用完了（过期已在上面拦掉）
+  if (item.status === "ready") return `<span class="badge badge-red">已用完</span>`;
   if (item.status === "pending") return `<span class="badge badge-gray">上传中</span>`;
   if (item.status === "disabled") return `<span class="badge badge-red">已停用</span>`;
   return `<span class="badge badge-gray">${escapeHtml(item.status)}</span>`;

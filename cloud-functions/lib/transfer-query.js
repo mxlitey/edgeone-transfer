@@ -1,5 +1,21 @@
 import { rpcValue, isMissingFunction } from "./db.js";
 
+/**
+ * 一条记录"此刻能不能下载"——库函数 `transfer_usable` 在 JS 侧的镜像。
+ *
+ * 权威定义在库里（统计、后台筛选、扣次闸门都调它）。但有些地方只拿到一行数据、
+ * 发不出一次 rpc：下载页要回 `downloadable`，后台徽章要判断"可用/已用完"。
+ * 这些地方如果各写一遍三个条件，就会重演"统计说 0、界面说可用"的老问题——
+ * 所以 JS 侧也只留这一份。
+ */
+export function isUsable(row) {
+  return (
+    row.status === "ready" &&
+    new Date(row.expires_at).getTime() > Date.now() &&
+    Number(row.download_count) < Number(row.max_downloads)
+  );
+}
+
 // 管理端与 v1 API 共用的查询层：两处返回结构必须一致，
 // 否则同一个文件在后台和 API 里"过期时间"、"剩余次数"口径会对不上。
 //
@@ -13,6 +29,7 @@ export function toPublicRow(row, { withPasscode = false } = {}) {
     ...(withPasscode ? { passcode: passcodePlain || "" } : {}),
     remainingDownloads: Math.max(0, row.max_downloads - row.download_count),
     expired: new Date(row.expires_at).getTime() <= Date.now(),
+    usable: isUsable(row),
   };
 }
 

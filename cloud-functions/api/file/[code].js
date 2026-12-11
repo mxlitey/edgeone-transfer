@@ -2,6 +2,7 @@ import { getDb } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
 import { getConfig } from "../../lib/config.js";
 import { removeTransfer } from "../../lib/gc.js";
+import { isUsable } from "../../lib/transfer-query.js";
 import { json, fail, methodNotAllowed } from "../../lib/http.js";
 
 export async function onRequest({ request, params, env }) {
@@ -48,6 +49,7 @@ export async function onRequest({ request, params, env }) {
     remainingDownloads: remaining,
     expiresAt: row.expires_at,
     expired,
-    downloadable: row.status === "ready" && !expired && remaining > 0,
+    // 与库里的 transfer_usable 同一条判定（这里只拿到一行，发不出 rpc）
+    downloadable: isUsable(row),
   });
 }

@@ -2,6 +2,7 @@ import { getDb, rpcValue, isMissingFunction } from "../../../lib/db.js";
 import { getBlobStore } from "../../../lib/blob.js";
 import { removeTransfer } from "../../../lib/gc.js";
 import { requireAdmin } from "../../../lib/security.js";
+import { toPublicRow } from "../../../lib/transfer-query.js";
 import { json, fail, readJson, methodNotAllowed } from "../../../lib/http.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -75,14 +76,7 @@ async function updateFile({ request, env, id }) {
   const value = rpcValue(data);
   if (!value?.ok || !value.row) return fail("记录不存在", 404);
 
-  const { passcode_hash: passcodeHash, ...rest } = value.row;
-  return json({
-    ok: true,
-    item: {
-      ...rest,
-      hasPasscode: Boolean(passcodeHash),
-      remainingDownloads: Math.max(0, rest.max_downloads - rest.download_count),
-      expired: new Date(rest.expires_at).getTime() <= Date.now(),
-    },
-  });
+  // 回读的那行按列表同一套规则整形：remainingDownloads / expired / usable
+  // 都在 toPublicRow 里算，别在这里再拼一份——否则 PATCH 回来的徽章又和列表不一致
+  return json({ ok: true, item: toPublicRow(value.row) });
 }
