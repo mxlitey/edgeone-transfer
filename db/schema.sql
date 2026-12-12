@@ -714,4 +714,15 @@ alter default privileges in schema public revoke execute on functions from publi
 --       execute format('grant execute on all functions in schema public to %I', r.rolname);
 --     end loop;
 --   end $$;
+--
+-- 恢复之后还剩两件事，别当成收尾了：
+-- 1) 上面那个循环是按"所有非系统角色"整轮授的。库里若还有别的角色（报表、
+--    调试、旧应用），它们现在也能调 admin_transfers_page —— 那支函数会吐出
+--    passcode_plain 明文提取码与 uploader_ip。确认办法：看 application_name
+--    是 PostgREST 的那个 usename，只留它，其余 revoke 掉。
+-- 2) 新函数不会自动带上这个授权。上面 alter default privileges 把新函数的
+--    EXECUTE 从 PUBLIC 撤了，却没有对应的 grant —— 所以下次往本文件里加函数，
+--    部署后只有那一支回 42501，已存在的一个都不受影响。补一句即可（role 换成
+--    确认过的名字）：
+--      alter default privileges in schema public grant execute on functions to <role>;
 -- 不加任何 policy = 对 anon / authenticated 全部拒绝，仅 secret key 可用

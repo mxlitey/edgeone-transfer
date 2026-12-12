@@ -280,6 +280,8 @@ PostgREST 每次调用 = 一次 HTTPS 往返，边缘到库跨区域，延迟随
 
 **库函数默认对 PUBLIC 可执行。** `create function` 会把 `EXECUTE` 授给 `PUBLIC`，而这批函数全是 `security definer`——绕过 RLS。表开 RLS 只挡"直接读写表"，挡不住 RPC。所以 `schema.sql` 末尾有 `revoke execute on all functions in schema public from public`（用 `PUBLIC` 而不是 `anon`/`authenticated`，后两个角色在 Makers 的库里不存在）。**线上真踩过这个坑**：revoke 之后上传报「写入记录失败」、后台登录报 503，而 `GET /api/file/<code>` 照常 200——这个指纹（表查询正常、所有 RPC 报 42501）就是"少了一句 grant"，因为 PostgREST 连接的角色不是函数 owner。角色用 `select usename, application_name, count(*) from pg_stat_activity where usename is not null group by 1,2` 查（`application_name` 不是 `psql`/`console` 的那些，通常是连接池），再 `grant execute on all functions in schema public to <role>`。代码侧现在能自解释：`isPermissionDenied` 把这类错误回 **503 并指向 `db/sql/08.sql` 末尾**，而不是笼统的"写入记录失败"。
 
+这个 `grant` **只覆盖执行那一刻已存在的函数**：`alter default privileges ... revoke execute on functions from public` 管的是"以后新建的函数默认不开放"，但没有对应的 grant，于是下次往 `schema.sql` 里加函数、部署之后**只有新加那一支**回 42501，已存在的一个都不受影响——这种"单个接口坏、其它全好"的表现比全站故障更难联。加函数时顺手补 `alter default privileges in schema public grant execute on functions to <role>`。
+
 **推送前必须 `npm run check`。** 它跑的是 `edgeone makers generate-routes`，会校验套餐约束。`edgeone validate` 只查 JSON 结构，**不查套餐限制**——拿它当构建预演会漏掉真正的拦截点。
 
 **免费套餐 cron 最短间隔 86400 秒。** 写成 `0 * * * *` 会让构建在 schedule 校验处中止：静态文件照发，但 `routes.json` 不生成，**云函数与 rewrite 一起消失**。表现不是 5xx，而是"页面正常、每个 `/api/*` 返回首页 HTML"。
