@@ -1,4 +1,4 @@
--- 第 1/8 段 · 源指纹 597eda21365b · 勿直接改，改 schema.sql 后跑 npm run db:split
+-- 第 1/8 段 · 源指纹 4f11f9212232 · 勿直接改，改 schema.sql 后跑 npm run db:split
 
 -- ============================================================
 -- 临时文件中转站 · 数据库结构
@@ -93,3 +93,10 @@ begin
       foreign key (file_id) references public.files (id) on delete set null;
   end if;
 end $$;
+
+-- 限流事件表（滑动窗口计数用）
+create table if not exists public.rate_limit_events (
+  id          bigserial primary key,
+  bucket      text not null,
+  created_at  timestamptz not null default now()
+);

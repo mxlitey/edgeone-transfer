@@ -13,6 +13,7 @@ import {
   serverError,
 } from "../../lib/http.js";
 import { sweepPending, removeTransfer } from "../../lib/gc.js";
+import { findTransfer } from "../../lib/transfer-query.js";
 
 // 每次上传顺带回收几条僵尸上传：不依赖 cron 频率，也不额外占用一次函数调用
 const PIGGYBACK_SWEEP = 3;
@@ -173,7 +174,14 @@ export async function handle({ request, env, waitUntil }, options = {}) {
     if (!uploadUrl) {
       // 记录已经写进库了，但它对应的上传地址从来没有发给任何人 —— 不回收的话
       // 这条 pending 要等 20 分钟才被 sweepPending 捡走，中间一直占着一行。
-      await removeTransfer(db, store, { id: result.file_id, blob_key: finalBlobKey });
+      //
+      // 必须按短码把 transfers 行读回来再删：`result.file_id` 是 **files.id**。
+      // 拿它当 transfers.id 用，`transfer_shared(K, files.id)` 恒为真（那条记录的
+      // id 当然不等于 files.id，于是"有人在用"成立）、`drop_transfer` 的
+      // `where id = p_id` 又匹配不到任何行 —— 整次调用返回成功，实际一条都没删。
+      // 只在签发失败的路径上多一次读库，可以接受；换成错误 id 是静默空转。
+      const row = await findTransfer(db, finalCode).catch(() => null);
+      if (row) await removeTransfer(db, store, row);
       return fail("签发上传地址失败，请重试", 500);
     }
   }

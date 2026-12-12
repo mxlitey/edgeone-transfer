@@ -22,7 +22,16 @@ const CHECK_ONLY = args.includes("--check");
 const sizeArg = args.find((arg) => Number(arg) > 0);
 const MAX = Number(sizeArg) > 0 ? Number(sizeArg) : 4000;
 
-const source = readFileSync(SRC, "utf8");
+const raw = readFileSync(SRC, "utf8");
+
+// 先统一换行再算指纹、再切分。
+//
+// 仓库里存的是 LF（.gitattributes 的 `* text=auto eol=lf`），但 Windows 工作副本
+// 常是 CRLF；指纹若按工作副本的字节算，同一份文件在两个平台上就是两个指纹，
+// `db:check` 在全新 clone 上必然失败（实测：LF 版 4499340fd5af / CRLF 版 597eda21365b，
+// 内容一字不差）。而且 CR 会让每条语句多算一个字符，段边界也跟着漂，
+// 于是"重新切分"还会产生一份无意义的大 diff。
+const source = raw.replace(/\r\n/g, "\n");
 
 /**
  * 按顶层分号切语句。

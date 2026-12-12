@@ -1,4 +1,4 @@
--- 第 7/8 段 · 源指纹 597eda21365b · 勿直接改，改 schema.sql 后跑 npm run db:split
+-- 第 7/8 段 · 源指纹 4f11f9212232 · 勿直接改，改 schema.sql 后跑 npm run db:split
 
 
 

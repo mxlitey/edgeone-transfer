@@ -142,7 +142,7 @@ edgeone-transfer/
 | GET | `/api/admin/files` | `admin/files.js` | `Bearer` 管理令牌 | 后台列表，参数 `page` / `pageSize`(≤50) / `status` / `q` |
 | PATCH | `/api/admin/files/:id` | `admin/files/[id].js` | `Bearer` | 只接受 `maxDownloads`(1–10) / `note`(≤200) |
 | DELETE | `/api/admin/files/:id` | 同上 | `Bearer` | 删对象 → 删记录（顺序不可反） |
-| POST | `/api/cron/cleanup` | `cron/cleanup.js` | 无（改用库内闸门：一小时最多一次） | 全量回收 + 清限流日志；闸门未过时回 200 `{skipped}` |
+| POST | `/api/cron/cleanup` | `cron/cleanup.js` | 无（库内闸门：一天一次，fail-closed） | 全量回收 + 清限流日志；闸门未过或库不可用时回 200 `{skipped}` |
 | POST | `/api/mcp` | `mcp.js` | 可选 `X-API-Key` | MCP Streamable HTTP，无状态 |
 
 ### 关键契约
@@ -178,7 +178,7 @@ edgeone-transfer/
 | `security.js` | `randomCode` `randomPasscode` `normalizePasscode` `isPasscodeShape` `hashCode` `safeEqual` `signAdminToken` `verifyAdminToken` `requireAdmin` `PASSCODE_LENGTH` | 短码/提取码生成、哈希（pepper = **`ADMIN_TOKEN_SECRET`，唯一来源**）、管理令牌（同一密钥，不回退登录密码） | 各 api |
 | `rate.js` | `hitRateLimit(db, bucket, limit, window, { failClosed })` | 包一层 `hit_rate_limit`；库异常默认降级放行（`degraded: true`），传 `failClosed` 则返回 `allowed:false + degraded`（登录与 cron 闸门用它）：猜密码不能放行 | `admin/login.js`、`cron/cleanup.js` |
 | `auth.js` | `readApiKey` `resolveAuth` `fingerprint` | MCP 的 API Key 解析；无 Key 也可用（受限） | `mcp.js`、`mcp-tools.js` |
-| `gc.js` | `removeTransfer` `sweepExpired` `sweepPending` `removeTransfers` `sweepOrphans` `runFullSweep` | 回收：单条删除（对象优先）、过期/僵尸/孤儿清理 | `admin/files/[id].js`、`download`、`file`、`upload/abort`、`upload/confirm`（清理）、`mcp-tools`、`cron/cleanup` |
+| `gc.js` | `removeTransfer` `sweepExpired` `sweepPending` `removeTransfers` `sweepOrphans` `runFullSweep` | 回收：单条删除（对象优先）、过期/僵尸/孤儿清理；`removeTransfers` 删对象前查一次「批外引用」，秒传并发共用的字节不会被僵尸回收删掉 | `admin/files/[id].js`、`download`、`file`、`upload/abort`、`upload/confirm`（清理）、`mcp-tools`、`cron/cleanup` |
 | `files.js` | `newBlobKey` `sweepOrphanFiles` | 生成 `files/<uuid>` 键；回收"无引用且过了 `files.expires_at`"的文件行。单轮内最多 5 遍、每遍 100 条、总预算 60 秒，避免积压排在队尾永远轮不到 | `upload/init.js`、`gc.js` |
 | `concurrency.js` | `forEachLimit` `DELETE_CONCURRENCY` | 并发池，对象删除按 8 并发 | `files.js`、`gc.js` |
 | `transfer-query.js` | `isUsable` `toPublicRow` `listTransfers` `findTransfer` `findTransferPublic` | 后台与 MCP 共用的查询/整形层。`isUsable` 是 `transfer_usable` 的 JS 镜像；`toPublicRow` **按白名单输出**（`uploader_ip`/`note`/`blob_key` 永不外泄），`findTransferPublic` 供匿名 MCP 读取，`findTransfer`（`select *`）只留给删除路径 | `admin/files.js`、`admin/files/[id].js`、`file/[code].js`、`mcp-tools.js` |
@@ -274,7 +274,7 @@ PostgREST 每次调用 = 一次 HTTPS 往返，边缘到库跨区域，延迟随
 
 **秒传信任调用方给的哈希。** 服务端不重算——重算意味着把整个对象读进函数，等于把"字节直传"的意义抹掉。所以哈希是**声明**而不是**验证**：调用方算错或造假，会让后来上传同一内容的人拿到错误字节。自建单租户场景可接受，公开多租户部署时这是必须补的一环。
 
-**定时任务带不了自定义请求头。** `edgeone.json` 的 `schedules` 只支持 `path` / `method` / `payload` / `timezone`（官方文档）。所以"配 `CRON_SECRET` 校验 `x-cron-secret`"这条路是死的——配了它就等于让每天的清理永远 401（这个坑踩过：从上线起一次没跑成功）。现在改用库内"一小时最多一次"的闸门。
+**定时任务带不了自定义请求头。** `edgeone.json` 的 `schedules` 只支持 `path` / `method` / `payload` / `timezone`（官方文档）。所以"配 `CRON_SECRET` 校验 `x-cron-secret`"这条路是死的——配了它就等于让每天的清理永远 401（这个坑踩过：从上线起一次没跑成功）。现在改用库内"一天一次"的闸门（`failClosed`：库不可用时直接跳过，不做全量 sweep）。
 
 **客户端 IP 只认 `eo-connecting-ip`。** 曾经按 `eo-connecting-ip` → `cf-connecting-ip` → `x-real-ip` → `x-forwarded-for` 回退，后三个客户端可自写；一旦边缘没覆盖它们，换个头的值就是新身份，上传配额与提取码限流一起失效。实测 EdgeOne 会覆盖这些头，但代码不该依赖"平台恰好覆盖了"。取不到落 `unknown` 桶，调用方对 `unknown` 放宽 3 倍配额。
 
@@ -283,6 +283,8 @@ PostgREST 每次调用 = 一次 HTTPS 往返，边缘到库跨区域，延迟随
 这个 `grant` **只覆盖执行那一刻已存在的函数**：`alter default privileges ... revoke execute on functions from public` 管的是"以后新建的函数默认不开放"，但没有对应的 grant，于是下次往 `schema.sql` 里加函数、部署之后**只有新加那一支**回 42501，已存在的一个都不受影响——这种"单个接口坏、其它全好"的表现比全站故障更难联。`08.sql` 末尾的 DO 块现在把这两句一起做了。
 
 **角色是 `authenticator`，不是 `admin`。** 这个库只有两个非系统角色：`pgdb_<id>_admin`（跑 DDL 的那个）与 `pgdb_<id>_authenticator`（Supavisor 连接池的登录角色）。客户端不直连库，全部经 Supavisor 转发，PostgREST 每条请求的 effective role 就是后者；前者是 owner，对自己的函数有隐含 `EXECUTE`，撤不掉也不受 revoke 影响。所以"revoke 之后还报 42501"这件事本身就说明 effective role 不是 owner。DO 块按 `application_name like 'Supavisor%'` 认这个角色，不把项目前缀写死进仓库（换部署就错）。
+
+**`pg_stat_activity.usename` 不是 effective role。** 实测同一个 `POST /rest/v1/rpc/transfer_stats`：带 publishable key 返回 `42501 permission denied for schema public`，带 secret key 返回 200 + 真实计数。也就是说 PostgREST 按 API Key 的类型切换角色，`usename` 只是登录角色，权限检查用的是切换之后那个。两个直接后果：判断该给谁 `grant execute` 时不能按 `usename` 或连接池名去猜（会授偏，症状是重新执行一遍 08 段接口又坏了）；真正挡住 publishable key 的是 `USAGE ON SCHEMA public`，不是 `revoke execute` —— 没有 USAGE 的角色给了 EXECUTE 也调不到。`08.sql` 末尾的 DO 块因此按 `rolcanlogin and not rolsuper and has_schema_privilege(rolname,'public','USAGE')` 授权。
 
 **推送前必须 `npm run check`。** 它跑的是 `edgeone makers generate-routes`，会校验套餐约束。`edgeone validate` 只查 JSON 结构，**不查套餐限制**——拿它当构建预演会漏掉真正的拦截点。
 
@@ -333,6 +335,8 @@ PostgREST 每次调用 = 一次 HTTPS 往返，边缘到库跨区域，延迟随
 | 秒传等于"哈希+大小即凭据" | 已知取舍 | 知道某文件的 sha256 与字节数，就能为自己建一条指向他人字节的 ready 链接。内容寻址的固有代价，自建单租户场景接受 |
 | 无提取码的公开链接不限流 | 有意为之 | 下载次数本身就是限制（1–10 次），再加一道限流只会拦住真正要发文件的人 |
 | `transfers.size_bytes` 在 confirm 时被客户端值覆盖 | 已知 | 与上一条同源：拿不到真实大小。`files.size_bytes`（秒传匹配用）不受影响 |
+| `eo-connecting-ip` 缺失时全站共用一个 `unknown` 桶 | 已知取舍 | 生产上该头由平台注入（实测换头无法绕过限流），所以只在换平台、自建反代、本地 dev 时发作。此时全站共享 30 次/10 分钟；这个代价值得付，因为另一条路（多信一个可伪造头）等于没有限流 |
+| 全量清理一天最多一次 | 有意为之 | 匿名者把额度用掉，跑的还是同一轮清理，他不损失什么、服务器也不多做。设成一天而不是一小时，是为了不让人把 `store.list()` 全量遍历从 1 次/天抬到 24 次/天。代价是失败要等次日，期间靠 init 的 piggyback 与就地回收兜着 |
 
 2026-12-11 已清理的无调用方代码（`claim_download`、`transfer_count`、`makeStore`）见 §4「已退役」。
 

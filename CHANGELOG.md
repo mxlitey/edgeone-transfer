@@ -8,6 +8,48 @@
 
 ## 2026-12-12
 
+### 二轮审计：僵尸回收会删掉别人正在用的字节
+
+`removeTransfers` 对每个 key 无条件 `store.delete`，注释的前提是"pending 记录的 blob_key 都是 init 时新建的、不可能共用"。这个前提在并发下不成立：同一份内容在第一次上传还没 confirm 时再传一次，`begin_upload` 的 `unique_violation` 分支会读回已存在的 `files` 行、再用它的 `blob_key` 插一条 pending 记录（`v_dedup` 为 false）。于是 A 已 ready 的字节与 B 的半路记录共用一个 key —— B 放弃上传，20 分钟后僵尸回收就把 A 的文件删了。这不是回收垃圾，是**数据丢失，且不可恢复**。
+
+而且触发面被放大过：init 每次顺带带走 3 条僵尸（`PIGGYBACK_SWEEP`），这条路径每天都在被高频执行。
+
+修法不是"pending 一律不删字节"（那会让取消上传的字节一直留到 `files.expires_at`，等于多占 24 小时），而是删对象前先查一次"这批记录之外还有谁在用这个 key"：一次 `in` 批量查询（每 100 个 key 一批），有外人引用就只删记录、字节留下；查不出来就整批不动——留垃圾只占空间，删错了不可恢复。
+
+### 修复：签发失败时的"立刻回收"其实是空操作
+
+`init.js` 传的是 `result.file_id`，那是 **`files.id`**，而 `removeTransfer` 要的是 `transfers.id`。传错之后 `transfer_shared(K, files.id)` 恒为真（那条记录的 id 当然不等于 `files.id`，于是"有人在用"成立）→ 跳过删对象；`drop_transfer` 的 `where id = p_id` 又匹配不到任何行 → 记录也留着。整次调用返回成功，实际一条都没删。
+
+现在按短码把记录读回来再删。只在签发失败的路径上多一次读库，换掉的是静默空转。
+
+### 修复：`db:check` 在任何全新 clone 上必然失败
+
+`split.mjs` 直接按工作副本的字节算指纹，而 Windows 工作副本是 CRLF、仓库存的是 LF（`.gitattributes` 里 `* text=auto eol=lf`）。同一份文件于是有两个指纹：LF 版 `4499340fd5af`、CRLF 版 `597eda21365b`，而提交进去的 `db/sql` 带的是后者。CR 还会让每条语句多算一个字符，段边界跟着漂，"重新切分"产生一份无意义的大 diff。
+
+现在读入即 `replace(/\r\n/g, "\n")`，指纹、切分、写出全走 LF。顺带的好处：`begin_upload` 从 3904 降到 3792 字符，额度余量从 6 变成 118。
+
+### 修复：授权 DO 块会授偏角色
+
+上一版按 `pg_stat_activity` 里 `application_name like 'Supavisor%'` 的 `usename` 授权。实测这个假设是错的：同一个 `POST /rest/v1/rpc/transfer_stats`，带 **publishable** key 返回 `42501 permission denied for schema public`，带 **secret** key 返回 `200` + 真实计数——PostgREST 按 API Key 的类型切换角色，`usename` 只是登录角色，参与权限检查的是切换之后那个。
+
+改成反问"谁本来就能进这个 schema"：`rolcanlogin and not rolsuper and has_schema_privilege(rolname,'public','USAGE')`。能进才谈得上执行权，没有 USAGE 的角色给了 EXECUTE 也调不到（publishable key 那条路正是被 USAGE 挡住的，不是被 `revoke execute` 挡住的——这点之前说反了）。一个都匹配不上时 `raise exception`，不静默跳过。
+
+### 调整：全量清理改成一天一次
+
+库内闸门从"一小时最多一次"改成"一天一次"。匿名者把额度用掉，跑的还是同一轮清理，他不损失什么；但一小时一次意味着匿名可以把 `store.list()` 全量遍历从 1 次/天抬到 24 次/天，那是可放大的资源消耗。同时把闸门改成 `failClosed`：库不可用时这轮清理本来也跑不动，放行只会让每次调用白跑一遍对象存储。
+
+### 其它（低危）
+
+- `hash.js` 的 `fileHash` 不再吞异常返回空串。那段注释写的"服务端把空串当成没提供指纹，走普通上传"早就不存在了——`init` 现在缺指纹直接 400，于是"返回空串"等于把失败推给服务端，用户看到一句和文件无关的报错。调用方 `upload.js` 的 `try/catch` 本来就是为抛异常写的，现在才真正生效。
+- `runFullSweep` 新增 `incomplete`：`sweepOrphanFiles` / `sweepOrphans` 被跳过（索引读不出、为空或截断）时，cron 之前仍只报 `ok:true`，等于把"没跑完"读成"今天没有垃圾"。
+- `keysUsedByOutsiders` 查引用失败时整批放弃删除，与 `removeTransfer` 的口径一致。
+
+### 明确不改
+
+- **`eo-connecting-ip` 缺失时全站共用一个桶**：生产上该头由平台注入（实测换头无法绕过限流），只在换平台/自建反代时发作。多信一个可伪造头等于没有限流，宁可共用。
+- **`originOf` 优先信 `x-forwarded-host`**：只影响发起者自己拿到的 `shareUrl`，且已有 `INTERNAL_HOST` 拦内部域名。
+- **`confirm` 用客户端声明的大小覆盖 `transfers.size_bytes`**：拿不到真实大小的同源取舍，`files.size_bytes`（秒传匹配用）不受影响。
+
 ### 安全加固：撤销库函数的匿名执行权
 
 `schema.sql` 结尾的注释一直写着「这里显式撤销匿名角色权限，避免误开放」，但**实现里只有三句 `enable row level security`，一句 `revoke` 都没有**。`create function` 默认把 `EXECUTE` 授给 `PUBLIC`，而这批函数全是 `security definer`——以 owner 身份运行，完全绕过 RLS。表开 RLS 只挡"直接读写表"，挡不住 `POST /rest/v1/rpc/<name>`。

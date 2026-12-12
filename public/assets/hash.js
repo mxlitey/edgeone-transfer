@@ -100,13 +100,12 @@ export async function sha256Hex(input) {
 }
 
 /**
- * 给 File 算指纹。算不出来（老浏览器、内存不足）就返回空串——
- * 服务端把空串当成"调用方没提供指纹"，走普通上传，不报错。
+ * 给 File 算指纹。算不出来（内存不足、老浏览器）就**直接抛**，由调用方决定说法。
+ *
+ * 曾经这里吞掉异常返回空串，注释还写着"服务端把空串当成没提供指纹，走普通上传"——
+ * 那套兜底早就不存在了：`/api/upload/init` 现在缺指纹直接 400。于是"返回空串"
+ * 等于把失败推到服务端，用户看到一句和文件无关的报错。吞异常比不处理更难查。
  */
 export async function fileHash(file) {
-  try {
-    return await sha256Hex(new Uint8Array(await file.arrayBuffer()));
-  } catch {
-    return "";
-  }
+  return await sha256Hex(new Uint8Array(await file.arrayBuffer()));
 }

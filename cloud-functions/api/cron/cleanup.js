@@ -13,9 +13,12 @@ const RATE_LOG_TTL = 2 * DAY;
 // **带不了自定义请求头**，所以用 x-cron-secret 当硬门等于让定时任务永远 401。
 // （这个坑踩过：一天一次的清理从上线起就没成功执行过。）
 //
-// 改成库内闸门：一小时最多一次。谁触发都一样，匿名狂刷只会连续拿到 skipped；
-// 而"中途失败"一小时后还能重试，比"精确每天一次"更贴合实际。
-const GATE_WINDOW = 3600;
+// 改成库内闸门，一天一次。谁触发都一样：匿名把这次额度用掉，跑的还是同一轮清理，
+// 平台那次拿到的 skipped 并不损失功能——他想要的效果和他自己触发是一回事。
+// 取一天而不是一小时，是为了别让匿名能把这份重活从 1 次/天提到 24 次/天。
+// 代价是失败要等次日；中途失败靠 init 的 piggyback（每次 3 条）与打开链接时的
+// 就地回收兜着，不至于积一整天的量。
+const GATE_WINDOW = 86400;
 const GATE_BUCKET = "cron:cleanup";
 
 export async function onRequest({ request, env }) {
@@ -25,11 +28,14 @@ export async function onRequest({ request, env }) {
   const cfg = getConfig(env);
   const db = getDb(env);
 
-  const gate = await hitRateLimit(db, GATE_BUCKET, 1, GATE_WINDOW);
+  // fail-closed：库不可用时这轮清理本来也跑不动（sweep 全部依赖库），
+  // 放行只会让每次调用都白跑一遍 store.list()，把故障放大。
+  const gate = await hitRateLimit(db, GATE_BUCKET, 1, GATE_WINDOW, { failClosed: true });
   if (!gate.allowed) {
-    // 不是错误：本小时内已经跑过一轮。回 200 让平台调度看到成功，
+    // 不是错误：本日内已经跑过一轮。回 200 让平台调度看到成功，
     // 免得把"限流"读成"任务失败"而触发告警或重试风暴。
-    return json({ ok: true, skipped: "本小时内已清理", retryAfter: gate.retryAfter });
+    const why = gate.degraded ? "数据库不可用，本轮跳过" : "本日内已清理";
+    return json({ ok: true, skipped: why, retryAfter: gate.retryAfter });
   }
 
   const store = getBlobStore(env);

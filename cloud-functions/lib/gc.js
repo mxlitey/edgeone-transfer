@@ -100,11 +100,53 @@ export async function sweepPending(db, store, pendingTtlSeconds, limit = BATCH) 
 }
 
 /**
- * 批量删除一批"字节独占"的记录及其对象。
+ * 找出"这批待删记录之外还有人引用"的 key。
  *
- * 只服务 pending 场景（取消上传、僵尸回收）：这些记录的 blob_key 都是 init
- * 时新建的，秒传命中的记录直接落成 ready，所以不存在两条待删记录共用一份
- * 字节的情况，不需要查引用。
+ * 只查 `transfers`：`files.blob_key` 唯一，一份字节最多一行 files，
+ * 而它正是这批记录引用的那一行——批内记录全删之后它就是无引用状态，
+ * 交给 `drop_transfers` 顺带清掉即可。
+ *
+ * 一次 `in` 查一批而不是逐 key 调 `transfer_shared`：僵尸回收是 300 条一批，
+ * 逐条一次 RPC 会把一轮清理拖成几百次往返。
+ *
+ * 返回 null 表示"查不出来"，调用方必须据此整批放弃删除。
+ */
+async function keysUsedByOutsiders(db, byKey) {
+  const keys = [...byKey.keys()];
+  if (keys.length === 0) return new Set();
+
+  const alive = new Set();
+  const CHUNK = 100;
+  for (let i = 0; i < keys.length; i += CHUNK) {
+    const slice = keys.slice(i, i + CHUNK);
+    const { data, error } = await db.from("transfers").select("id, blob_key").in("blob_key", slice);
+    if (error) {
+      console.error(`[gc] 引用检查失败：${error.message}`);
+      return null;
+    }
+    for (const row of data || []) {
+      const mine = byKey.get(row.blob_key);
+      // 批内的 id 不算"外人"；其余任何一条都意味着字节还在被人用
+      if (!mine || !mine.includes(row.id)) alive.add(row.blob_key);
+    }
+  }
+  return alive;
+}
+
+/**
+ * 批量删除一批记录及其对象。
+ *
+ * 服务 pending 场景（取消上传、僵尸回收）。但"这种记录的 blob_key 一定独占"
+ * 这个前提**不成立**：同内容在第一次上传还没 confirm 时再传一次，
+ * `begin_upload` 的 unique_violation 分支会读回已存在的 files 行，再用它的
+ * blob_key 插一条 pending 记录（v_dedup 为 false）。于是 A 已经 ready 的字节
+ * 与 B 的半路记录共用一个 key —— B 放弃后如果这里直接 store.delete，
+ * 删掉的是 A 的文件。这不是回收垃圾，是数据丢失。
+ *
+ * 所以删对象前必须先问一句"这批记录之外还有谁在用这个 key"：有就只删记录、
+ * 字节留下（files 行由 drop_transfers 按引用关系顺带判断）。
+ * 这类"被外人引用"的 key 只可能是秒传并发窗口里的少数几条，多一次批量查询
+ * 换来的是"不会把活文件删掉"，很划算。
  *
  * 已就绪的过期记录不走这里——它们只删记录，字节由 files.expires_at 管。
  *
@@ -132,7 +174,19 @@ export async function removeTransfers(db, store, rows) {
     else byKey.set(row.blob_key, [row.id]);
   }
 
+  // 查不出来就整批不动：留一份垃圾只是占点空间，删错了不可恢复
+  const foreign = await keysUsedByOutsiders(db, byKey);
+  if (foreign === null) {
+    for (const row of list) result.failed.push({ id: row.id, reason: "引用检查失败" });
+    return result;
+  }
+
   await forEachLimit([...byKey.entries()], DELETE_CONCURRENCY, async ([key, rowIds]) => {
+    // 还有别的记录在用这份字节：只删记录，对象与 files 行都留下
+    if (foreign.has(key)) {
+      removable.push(...rowIds);
+      return;
+    }
     try {
       await store.delete(key);
       removable.push(...rowIds);
@@ -308,6 +362,9 @@ export async function runFullSweep(db, store, pendingTtlSeconds) {
     // 批量函数没建时上面两条一条都没删。这必须往上抛：
     // 悄悄返回 ok 会让"清理整体失效"看起来像"今天没有过期记录"。
     missing: Boolean(expired.missing || pending.missing),
+    // 跳过 ≠ 干净：files 行数读不出、索引为空、对账被截断时上面两条都是没跑完，
+    // 但 ok 仍然是 true。单列一个字段，免得"今天删了 0 条"被当成"今天没有垃圾"。
+    incomplete: Boolean(files.skipped || orphans.skipped),
     removed: expired.removed + pending.removed,
     // 这轮一共少了多少"样"东西：记录 + 文件行 + 孤儿对象。
     // 三者单位不同，别拿来当"释放了多少字节"用；要看分类就各自看上面的 removed / deleted。

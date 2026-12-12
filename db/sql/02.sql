@@ -1,13 +1,6 @@
--- 第 2/8 段 · 源指纹 597eda21365b · 勿直接改，改 schema.sql 后跑 npm run db:split
+-- 第 2/8 段 · 源指纹 4f11f9212232 · 勿直接改，改 schema.sql 后跑 npm run db:split
 
 
-
--- 限流事件表（滑动窗口计数用）
-create table if not exists public.rate_limit_events (
-  id          bigserial primary key,
-  bucket      text not null,
-  created_at  timestamptz not null default now()
-);
 
 create index if not exists rate_limit_bucket_idx on public.rate_limit_events (bucket, created_at desc);
 
