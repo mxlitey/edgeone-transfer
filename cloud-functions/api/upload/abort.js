@@ -1,6 +1,6 @@
 import { getDb } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
-import { json, fail, readJson, methodNotAllowed } from "../../lib/http.js";
+import { json, fail, readJson, methodNotAllowed, serverError } from "../../lib/http.js";
 import { removeTransfer } from "../../lib/gc.js";
 
 // 中途中止上传：前端在 PUT 失败 / 用户取消 / 关闭确认流程时调用。
@@ -23,7 +23,7 @@ export async function handle({ request, env }, options = {}) {
     .select("id, code, blob_key, status, uploader_ip")
     .eq("code", code)
     .maybeSingle();
-  if (error) return fail(error.message, 500);
+  if (error) return serverError("abort", error, "取消失败，请稍后重试");
   if (!row) return json({ ok: true, released: false, reason: "记录不存在" });
 
   // 与 confirm 一致：只认短码，不比对 IP。上传中切网络是常态，拦下来只会留下
@@ -35,7 +35,11 @@ export async function handle({ request, env }, options = {}) {
 
   const store = getBlobStore(env);
   const result = await removeTransfer(db, store, row);
-  if (!result.removed) return fail(`回收失败：${result.reason}`, 500);
+  // result.reason 里可能带库/存储层细节（"引用检查失败：..."），只进日志不外泄
+  if (!result.removed) {
+    console.error(`[abort] 回收失败 ${row.code}：${result.reason}`);
+    return fail("回收失败，请稍后重试", 500);
+  }
 
   return json({ ok: true, released: true, code });
 }

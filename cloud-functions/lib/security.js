@@ -57,7 +57,7 @@ export function safeEqual(a, b) {
 }
 
 export function signAdminToken(secret, ttlSeconds = 12 * 3600) {
-  if (!secret) throw new Error("缺少 ADMIN_PASSWORD，无法签发管理令牌");
+  if (!secret) throw new Error("缺少 ADMIN_TOKEN_SECRET，无法签发管理令牌");
   const payload = { sub: "admin", exp: Date.now() + ttlSeconds * 1000 };
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
   const sig = createHmac("sha256", secret).update(body).digest("base64url");
@@ -84,6 +84,7 @@ export function verifyAdminToken(token, secret) {
 export function requireAdmin(request, env) {
   const header = request.headers.get("authorization") || "";
   const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
-  const secret = env.ADMIN_TOKEN_SECRET || env.ADMIN_PASSWORD || "";
+  // 只认独立密钥，不回退登录密码（原因见 lib/config.js 的 tokenSecret 注释）
+  const secret = env.ADMIN_TOKEN_SECRET || "";
   return verifyAdminToken(token, secret);
 }

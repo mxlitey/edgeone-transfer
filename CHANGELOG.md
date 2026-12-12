@@ -6,6 +6,67 @@
 
 ---
 
+## 2026-12-12
+
+### 安全加固：撤销库函数的匿名执行权
+
+`schema.sql` 结尾的注释一直写着「这里显式撤销匿名角色权限，避免误开放」，但**实现里只有三句 `enable row level security`，一句 `revoke` 都没有**。`create function` 默认把 `EXECUTE` 授给 `PUBLIC`，而这批函数全是 `security definer`——以 owner 身份运行，完全绕过 RLS。表开 RLS 只挡"直接读写表"，挡不住 `POST /rest/v1/rpc/<name>`。
+
+补上两条 SQL：`revoke execute on all functions in schema public from public`，以及 `alter default privileges ... revoke execute on functions from public`。用 `PUBLIC` 而不是 `anon` / `authenticated`——后两个是 Supabase 的约定，Makers 的库里不存在，写了会直接报 role does not exist。
+
+实测确认当前部署的 PostgREST 有 API Key 网关（匿名 `GET /rest/v1/transfers` 回 401），所以这条不构成在野漏洞；但它把"注释骗人"改成了"注释与实现一致"，而骗人的注释比缺失的防御更危险。
+
+**执行后必须自测一次上传/下载/后台列表**：若全部 503，说明 PostgREST 角色不是函数 owner，需按 `db/sql/08.sql` 末尾的提示 `grant execute ... to <role>`。
+
+### 修复：定时清理从上线起就没成功执行过
+
+`cleanup.js` 只认 `x-cron-secret` 头，而 `edgeone.json` 的 `schedules` 按官方文档**只能带 `path` / `method` / `payload` / `timezone`，带不了自定义请求头**。也就是说 `CRON_SECRET` 一配，平台每天 02:00 那次调用必然 401——过期记录清理只靠 init 的 piggyback（每次 3 条）和有人打开链接时的就地回收在撑，孤儿对账一次没跑过。
+
+改法不是把密钥塞进 `payload`（仓库是公开的），而是换掉鉴权模型：清理是幂等的，真正要防的只有"匿名狂刷消耗资源"，于是用库内闸门 `hit_rate_limit('cron:cleanup', 1, 3600)`——一小时最多一次，谁触发都一样；漏跑一次一小时后还能重试。顺带只允许 POST（原来允许 GET，405 文案却写着"仅支持 POST"）。
+
+`CRON_SECRET` 从此不再读取，README 里标为弃用。
+
+### 修复：孤儿对账可能删掉正在使用的文件
+
+`collectActiveKeys` 跑满 `MAX_PAGES × KEY_PAGE`（5 万）就退出，把子集当全集用——超过 5 万条记录之后，剩下的 key 会被逐个判成孤儿删除。现在返回 `{keys, truncated}`，`sweepOrphans` 见到 `truncated` 整轮跳过。
+
+同一函数还有三处加固：分页加 `order by id`（`.range()` 不排序时前后页会重叠或漏行）；删除前对候选 key 再回查一次 `transfers` + `files`（快照与真正删除之间隔着几十秒，期间新上传的文件不在快照里）；回查失败就整页跳过。
+
+### 修复：`ADMIN_TOKEN_SECRET` 与登录密码脱钩，改为必填
+
+`tokenSecret` 原来写成 `env.ADMIN_TOKEN_SECRET || env.ADMIN_PASSWORD`，而它同时是管理令牌的签名密钥和提取码哈希的 pepper。后果是**改登录密码会让所有已发出链接的提取码变成"提取码错误"**，且没有任何地方会报出来。
+
+现在只读 `ADMIN_TOKEN_SECRET`：为空时，带提取码的上传/下载与后台登录一律 503，不做无 pepper 的比对（那等于把配置错误伪装成"对方输错了"）。公开链接的上传与下载不经过 pepper，不受影响。
+
+迁移注意：若线上该变量还没配，先在控制台把它设成与当前 `ADMIN_PASSWORD` **相同的值**——pepper 不变，历史提取码继续有效；之后再择机换成独立随机串（那时才让历史链接的提取码失效）。
+
+### 修复：限流不再信任可伪造的 IP 头
+
+`getIp` 原来按 `eo-connecting-ip` → `cf-connecting-ip` → `x-real-ip` → `x-forwarded-for` 依次回退。后三个客户端能自己写；实测 EdgeOne 会覆盖它们（换 XFF、伪造 `eo-connecting-ip`/`x-real-ip` 均无法绕过限流），但代码不该依赖"平台恰好覆盖了"。现在只认 `eo-connecting-ip`，取不到统一落 `unknown` 桶，`unknown` 桶的配额放宽 3 倍，免得平台内部调用或本地开发把正常用户挤掉。
+
+### 修复：匿名 MCP 不再泄漏上传者信息
+
+`get_transfer` 免鉴权可调，而它走的是 `findTransfer`（`select("*")`）+ `toPublicRow`（只剥 `passcode_*`），于是任何拿到分享链接的人都能读到 `uploader_ip`、`note`、`blob_key`、`file_id`。
+
+`toPublicRow` 改成**按白名单输出**（表里以后加列也不会自动外泄），并新增 `findTransferPublic` 只取公开字段给 MCP 用；`findTransfer`（整行）只留给需要 `blob_key` 的删除路径。
+
+### 其它
+
+- 匿名接口不再直出 `error.message`（新增 `http.serverError`：详情进日志、对外一句通用文案）。涉及 init / confirm / abort / file / download。
+- 下载响应补 `x-content-type-options: nosniff`。
+- `edgeone.json` 新增 `headers`：`X-Frame-Options: DENY`、`Referrer-Policy: strict-origin-when-cross-origin`。
+- 管理登录限流改为 fail-closed：库不可用时回 503，而不是放行让密码可无限猜。
+- init 签发上传地址失败时，先回收刚写入的 pending 记录再回 500，不再让它空等 20 分钟。
+- `sweepOrphanFiles` 单轮内最多跑 5 遍（每遍 100 条、总预算 60 秒），超过 100 条/天的积压不会再永远排在队尾。
+
+### 明确不修（评估后接受）
+
+- **25MB 上限只校验声明值**：实测平台对单对象有 25MiB 硬上限（26MB 的 PUT 直接被 550 reset），`createUploadUrl` 又没有 `maxSize` 参数、`store.list()` 也不返回 size。"声明 1KB、实存 25MiB"最多让统计偏小，不值得为它每次确认多读一遍字节。
+- **秒传 = 哈希+大小即凭据**：知道 sha256 与字节数就能建一条指向他人字节的链接。概率与前提都太苛刻，属于内容寻址的固有代价。
+- **公开链接不限流**：下载次数本身就是限制，再加一道只会拦住真正要发文件的人。
+
+---
+
 ## 2026-12-11
 
 ### contentHash 改为必传，秒传不再"看调用方心情"

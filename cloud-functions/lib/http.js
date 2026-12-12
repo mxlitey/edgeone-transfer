@@ -23,16 +23,30 @@ export async function readJson(request) {
   }
 }
 
+/**
+ * 取客户端 IP，只认平台注入的 `eo-connecting-ip`。
+ *
+ * 曾经按 `eo-connecting-ip` → `cf-connecting-ip` → `x-real-ip` → `x-forwarded-for`
+ * 依次回退。后三个头客户端自己就能写，一旦边缘没有覆盖它们（换平台、自建反代、
+ * 改了回源方式），"换个头的值"就等于换了个身份，上传配额与提取码限流一起失效。
+ *
+ * 取不到就统一落到 `unknown` 桶，而不是让调用方自报家门。代价是同一台机器上
+ * 所有"没有平台头"的请求共用一个桶，所以调用方对 unknown 要放宽阈值
+ * （见 init.js / download/[code].js 里的 `ip === "unknown"` 分支）。
+ */
 export function getIp(request) {
-  const h = request.headers;
-  const forwarded = h.get("x-forwarded-for");
-  return (
-    h.get("eo-connecting-ip") ||
-    h.get("cf-connecting-ip") ||
-    h.get("x-real-ip") ||
-    (forwarded ? forwarded.split(",")[0].trim() : "") ||
-    "unknown"
-  );
+  return request.headers.get("eo-connecting-ip") || "unknown";
+}
+
+/**
+ * 匿名接口的内部错误：详情进日志，对外只留一句通用文案。
+ *
+ * 直接把 `error.message` 返回给调用方，等于把 SQL 细节、表名、约束名送出去，
+ * 帮对方省掉了探测成本。管理端接口不在此列——那边的调用方已经过鉴权。
+ */
+export function serverError(where, error, message = "服务暂时不可用，请稍后重试") {
+  console.error(`[${where}] ${error?.code || ""} ${error?.message || error}`);
+  return fail(message, 500);
 }
 
 export function methodNotAllowed(allowed) {

@@ -1,8 +1,8 @@
 import { getDb } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
-import { getConfig } from "../../lib/config.js";
+import { getConfig, MISSING_SECRET } from "../../lib/config.js";
 import { hashCode, normalizePasscode, isPasscodeShape } from "../../lib/security.js";
-import { json, fail, readJson, getIp, methodNotAllowed } from "../../lib/http.js";
+import { json, fail, readJson, getIp, methodNotAllowed, serverError } from "../../lib/http.js";
 import { removeTransfer } from "../../lib/gc.js";
 
 // 提取码的两道限流：按 IP+短码挡单点爆破，按短码整体挡换 IP 的分布式尝试。
@@ -11,6 +11,9 @@ import { removeTransfer } from "../../lib/gc.js";
 const PASSCODE_IP_LIMIT = 8;
 const PASSCODE_CODE_LIMIT = 30;
 const PASSCODE_WINDOW = 600;
+
+// 取不到平台 IP 头时全站共用 unknown 桶（见 lib/http.js 的 getIp），配额放宽 3 倍
+const UNKNOWN_IP_FACTOR = 3;
 
 export async function onRequest(ctx) {
   const { request } = ctx;
@@ -36,6 +39,9 @@ async function handle({ request, params, env }) {
     return json({ error: "提取码错误", requiresPasscode: true }, 403);
   }
   const passcodeHash = submitted ? hashCode(submitted, cfg.tokenSecret) : null;
+  // 有提取码的记录必须用 pepper 算哈希；密钥缺失时不做无 pepper 的比对，
+  // 否则比对结果恒为"错误"，把配置问题伪装成"对方输错了"。
+  if (submitted && !cfg.tokenSecret) return fail(MISSING_SECRET, 503);
 
   // 主路径：一次 RPC 完成"读记录 + 校验提取码 + 两道限流 + 原子扣次"。
   // 不做多步流程兜底：函数缺失只可能是那次 create or replace 没跑，
@@ -56,7 +62,7 @@ async function handle({ request, params, env }) {
   try {
     stream = await store.get(record.blob_key, { type: "stream", consistency: "strong" });
   } catch (error) {
-    return fail(`读取文件失败：${error.message}`, 500);
+    return serverError("download", error, "读取文件失败，请稍后重试");
   }
   if (!stream) return fail("文件已丢失，请联系管理员", 404);
 
@@ -72,6 +78,9 @@ async function handle({ request, params, env }) {
       "content-type": record.content_type || "application/octet-stream",
       "content-disposition": `attachment; filename*=UTF-8''${encodedName}`,
       "cache-control": "no-store",
+      // content-type 由上传方任意指定，靠 content-disposition 兜底不够：
+      // 老浏览器仍可能按内容嗅探成 HTML。显式关掉嗅探。
+      "x-content-type-options": "nosniff",
       "x-downloads-remaining": String(remaining),
       "access-control-expose-headers": "content-disposition, x-downloads-remaining",
     },
@@ -83,11 +92,12 @@ async function handle({ request, params, env }) {
  * 返回 null 表示函数不存在（create or replace 没执行），调用方应当报错而非降级。
  */
 async function requestDownload(db, { code, passcodeHash, ip }) {
+  const factor = ip === "unknown" ? UNKNOWN_IP_FACTOR : 1;
   const { data, error } = await db.rpc("request_download", {
     p_code: code,
     p_passcode_hash: passcodeHash,
     p_ip: ip,
-    p_ip_limit: PASSCODE_IP_LIMIT,
+    p_ip_limit: PASSCODE_IP_LIMIT * factor,
     p_code_limit: PASSCODE_CODE_LIMIT,
     p_window_seconds: PASSCODE_WINDOW,
   });

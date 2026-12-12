@@ -162,6 +162,16 @@ export async function removeTransfers(db, store, rows) {
   return result;
 }
 
+/**
+ * 把库里所有"在用的 blob_key"读成一个集合。
+ *
+ * 返回 `{ keys, truncated }` 而不是直接返回 Set —— 这一层必须把"没读完"这件事
+ * 说出去。原来只返回集合，跑满 MAX_PAGES 就静静退出，调用方拿到的是个子集，
+ * 却当全集用；超过 5 万条记录之后，剩下的 key 会被逐个判成孤儿删掉（活文件丢）。
+ *
+ * 分页必须带 order by：`.range()` 不带排序时返回顺序没有保证，两次请求之间
+ * 只要有插入/删除，前后页就会重叠或漏行。
+ */
 async function collectActiveKeys(db) {
   const keys = new Set();
   for (let page = 0; page < MAX_PAGES; page += 1) {
@@ -169,15 +179,45 @@ async function collectActiveKeys(db) {
     const { data, error } = await db
       .from("transfers")
       .select("blob_key")
+      .order("id", { ascending: true })
       .range(from, from + KEY_PAGE - 1);
     if (error) throw new Error(`读取索引失败：${error.message}`);
     const rows = data || [];
     for (const row of rows) {
       if (row.blob_key) keys.add(row.blob_key);
     }
-    if (rows.length < KEY_PAGE) break;
+    if (rows.length < KEY_PAGE) return { keys, truncated: false };
   }
-  return keys;
+  // 最后一页正好填满 = 后面还有数据，但我们不读了
+  return { keys, truncated: true };
+}
+
+/**
+ * 把候选 key 再回查一次库里是否仍被引用。
+ *
+ * `collectActiveKeys` 的快照与真正删除之间有几十秒（前面还要跑三四个 sweep），
+ * 这段时间里新上传的文件已经进库、但不在快照里 —— 它们会被当成孤儿删掉。
+ * 删之前对"即将被删的那批 key"再问一次库，把窗口从几十秒压到毫秒。
+ *
+ * 两表都要查：`transfers` 是引用者，`files` 是尚未被引用的新登记行
+ * （上传是"先建 files 行、再建 transfers 行"，中间那一瞬只有 files 有 key）。
+ */
+async function stillReferenced(db, keys) {
+  const alive = new Set();
+  // 每批 100 个：URL 长度可控，也避免一次 in(...) 太宽
+  const CHUNK = 100;
+  for (let i = 0; i < keys.length; i += CHUNK) {
+    const slice = keys.slice(i, i + CHUNK);
+    const [transfers, files] = await Promise.all([
+      db.from("transfers").select("blob_key").in("blob_key", slice),
+      db.from("files").select("blob_key").in("blob_key", slice),
+    ]);
+    // 查不出来就当"还活着"：留一份垃圾只占空间，删错了就是数据丢失
+    if (transfers.error || files.error) throw new Error("复核引用关系失败");
+    for (const row of transfers.data || []) if (row.blob_key) alive.add(row.blob_key);
+    for (const row of files.data || []) if (row.blob_key) alive.add(row.blob_key);
+  }
+  return alive;
 }
 
 /**
@@ -194,7 +234,15 @@ export async function sweepOrphans(db, store, { prefix = "files/", maxPages = 20
     // 索引读不出来时绝不能删任何对象：空集合会被当成"全部是孤儿"
     return { skipped: true, reason: error.message, deleted: 0 };
   }
-  if (active.size === 0) {
+  if (active.truncated) {
+    // 读到的只是前 N 条，后面的 key 会被误判成孤儿 —— 这一轮干脆不删
+    return {
+      skipped: true,
+      reason: `在用的 key 超过 ${MAX_PAGES * KEY_PAGE} 条，本轮跳过以免误删`,
+      deleted: 0,
+    };
+  }
+  if (active.keys.size === 0) {
     return { skipped: true, reason: "索引为空，跳过对账以防误删", deleted: 0 };
   }
 
@@ -208,22 +256,40 @@ export async function sweepOrphans(db, store, { prefix = "files/", maxPages = 20
     const blobs = result?.blobs || [];
     scanned += blobs.length;
 
-    // 孤儿之间互不相关，同样按批并发删；串行时单页就该吃掉小半预算
-    const targets = blobs.filter((blob) => !active.has(blob.key));
-    await forEachLimit(targets, DELETE_CONCURRENCY, async (blob) => {
+    const candidates = blobs.filter((blob) => !active.keys.has(blob.key));
+    if (candidates.length > 0) {
+      // 删除前再问一次库：快照之后新登记的文件不能删
+      let alive;
       try {
-        await store.delete(blob.key);
-        deleted += 1;
+        alive = await stillReferenced(
+          db,
+          candidates.map((blob) => blob.key),
+        );
       } catch (error) {
-        failed.push({ key: blob.key, reason: error?.message || "删除失败" });
+        // 复核不了就整页跳过，下一轮再说
+        failed.push({ key: null, reason: error.message });
+        cursor = result?.cursor;
+        if (!cursor || blobs.length === 0) break;
+        continue;
       }
-    });
+
+      // 孤儿之间互不相关，按批并发删；串行时单页就该吃掉小半预算
+      const targets = candidates.filter((blob) => !alive.has(blob.key));
+      await forEachLimit(targets, DELETE_CONCURRENCY, async (blob) => {
+        try {
+          await store.delete(blob.key);
+          deleted += 1;
+        } catch (error) {
+          failed.push({ key: blob.key, reason: error?.message || "删除失败" });
+        }
+      });
+    }
 
     cursor = result?.cursor;
     if (!cursor || blobs.length === 0) break;
   }
 
-  return { skipped: false, scanned, deleted, failed, activeKeys: active.size };
+  return { skipped: false, scanned, deleted, failed, activeKeys: active.keys.size };
 }
 
 /** 一次性把三类回收跑完，供 cron 调用 */

@@ -3,6 +3,15 @@
   "cloudFunctions": {
     "maxDuration": 120
   },
+  "headers": [
+    {
+      "source": "/*",
+      "headers": [
+        { "key": "X-Frame-Options", "value": "DENY" },
+        { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" }
+      ]
+    }
+  ],
   "rewrites": [
     { "source": "/d/:code", "destination": "/d.html" },
     { "source": "/admin", "destination": "/admin.html" },

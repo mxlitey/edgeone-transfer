@@ -176,7 +176,7 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 | POST | `/api/download/:code` | 校验提取码 + 原子扣次 + 流式下载 |
 | POST | `/api/admin/login` | 管理密码换令牌（12 小时） |
 | GET/PATCH/DELETE | `/api/admin/files`、`/api/admin/files/:id` | 后台列表与文件管理；列表额外返回提取码明文 `passcode`（仅管理端）。`PATCH` 只接受 `maxDownloads`、`note`（过期时间不可改，保留期由上传时定死），没有停用状态——删除才是唯一的下线方式 |
-| POST | `/api/cron/cleanup` | 定时回收，可配 `CRON_SECRET` 保护 |
+| POST | `/api/cron/cleanup` | 定时回收。仅 POST；有库内闸门（一小时最多一次），未过闸回 200 `{skipped}` |
 | POST | `/api/mcp` | 云端 MCP 端点 |
 
 下载由函数流式代理，耗时取决于客户端带宽：25MB 在 120 秒的执行上限内，需要约 1.7 Mbps 以上。
@@ -189,7 +189,7 @@ curl -s -X POST "$BASE/api/upload/confirm" \
 
 扣次成功之后才去取对象流：`store.get` 抛错回 500，对象为空回 404「文件已丢失」，两种情况都不退次数。存储流的 `Response` body 直接透传，没有中间层——只有在需要判断"读没读完"时才需要那层包装，而它唯一的目的就是驱动退票。
 
-`x-downloads-remaining` 是扣减后的最终剩余次数，不会再变。
+`x-downloads-remaining` 是扣减后的最终剩余次数，不会再变。响应里还有 `x-content-type-options: nosniff`：`content-type` 由上传方指定，靠 `content-disposition` 兜底不够，得显式关掉嗅探。
 
 这条逻辑依赖 `db/schema.sql` 里的 `request_download` 等函数，升级时记得**先重跑该脚本、再发代码**。控制台 SQL 编辑器有长度上限，`db/sql/01..08.sql` 是同一份脚本按语句边界切好的分段，按序号执行即可（改 `schema.sql` 后跑 `npm run db:split` 重新生成）。
 

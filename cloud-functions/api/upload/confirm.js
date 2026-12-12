@@ -1,7 +1,7 @@
 import { getDb, rpcValue, isMissingFunction } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
 import { getConfig } from "../../lib/config.js";
-import { json, fail, readJson, methodNotAllowed, originOf } from "../../lib/http.js";
+import { json, fail, readJson, methodNotAllowed, originOf, serverError } from "../../lib/http.js";
 import { removeTransfer } from "../../lib/gc.js";
 
 export async function onRequest(ctx) {
@@ -25,7 +25,7 @@ export async function handle({ request, env }) {
     .select("id, code, blob_key, status, created_at, expires_at, file_id")
     .eq("code", code)
     .maybeSingle();
-  if (error) return fail(error.message, 500);
+  if (error) return serverError("confirm", error, "确认失败，请稍后重试");
   if (!row) return fail("找不到上传记录", 404);
   // 不再用上传者 IP 做硬校验：手机切基站、双栈网络、代理出口都会让同一个人的
   // init 与 confirm 来自不同 IP，一旦判错，用户看到的是"文件传完了但永远准备中"。
@@ -67,7 +67,7 @@ export async function handle({ request, env }) {
   });
   if (confirmed.error) {
     if (isMissingFunction(confirmed.error)) return fail("服务正在升级，请稍后再试", 503);
-    return fail(confirmed.error.message, 500);
+    return serverError("confirm", confirmed.error, "确认失败，请稍后重试");
   }
 
   // not_pending 通常是并发下另一次 confirm 抢先转正了：结果一致，按成功回

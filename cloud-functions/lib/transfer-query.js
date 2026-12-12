@@ -19,14 +19,35 @@ export function isUsable(row) {
 // 管理端与 v1 API 共用的查询层：两处返回结构必须一致，
 // 否则同一个文件在后台和 API 里"过期时间"、"剩余次数"口径会对不上。
 //
+// 返回字段用白名单：`findTransfer` 是 `select("*")`，一旦有人图省事把整行
+// 交给 toPublicRow，`uploader_ip`、`note`、`blob_key`、`file_id` 就会顺着
+// 匿名可调的 MCP `get_transfer` 一起漏出去（拿到分享链接的人就拿到了上传者 IP）。
+// 白名单还有一个好处：以后表里加列，默认不会自动出现在公开响应里。
+const PUBLIC_FIELDS = [
+  "id",
+  "code",
+  "file_name",
+  "content_type",
+  "size_bytes",
+  "status",
+  "max_downloads",
+  "download_count",
+  "expires_at",
+  "created_at",
+  "last_download_at",
+];
+
 // passcode（明文）默认不返回：这个函数同时被匿名可调的 MCP 工具复用，
 // 把提取码塞进公共返回体等于把门槛拆了。只有管理后台显式要才给。
 export function toPublicRow(row, { withPasscode = false } = {}) {
-  const { passcode_hash: passcodeHash, passcode_plain: passcodePlain, ...rest } = row;
+  const out = {};
+  for (const key of PUBLIC_FIELDS) {
+    if (row[key] !== undefined) out[key] = row[key];
+  }
   return {
-    ...rest,
-    hasPasscode: Boolean(passcodeHash),
-    ...(withPasscode ? { passcode: passcodePlain || "" } : {}),
+    ...out,
+    hasPasscode: Boolean(row.passcode_hash),
+    ...(withPasscode ? { passcode: row.passcode_plain || "" } : {}),
     remainingDownloads: Math.max(0, row.max_downloads - row.download_count),
     expired: new Date(row.expires_at).getTime() <= Date.now(),
     usable: isUsable(row),
@@ -79,6 +100,23 @@ export async function listTransfers(
 
 export async function findTransfer(db, code) {
   const { data, error } = await db.from("transfers").select("*").eq("code", code).maybeSingle();
+  if (error) throw new Error(error.message);
+  return data || null;
+}
+
+/**
+ * 按短码取一行"只含公开字段"的记录，服务匿名可调的 MCP `get_transfer`。
+ *
+ * 不用 `findTransfer` + 事后裁剪：`select("*")` 会把 `uploader_ip`、`note`、
+ * `blob_key` 一起从库里搬进进程，靠下游记得剥掉太脆。只有删除路径需要 `blob_key`，
+ * 它单独走 findTransfer。
+ */
+export async function findTransferPublic(db, code) {
+  const { data, error } = await db
+    .from("transfers")
+    .select([...PUBLIC_FIELDS, "passcode_hash"].join(","))
+    .eq("code", code)
+    .maybeSingle();
   if (error) throw new Error(error.message);
   return data || null;
 }

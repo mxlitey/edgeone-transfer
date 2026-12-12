@@ -1,6 +1,6 @@
 import { getDb } from "./db.js";
 import { getBlobStore } from "./blob.js";
-import { findTransfer, listTransfers, toPublicRow } from "./transfer-query.js";
+import { findTransfer, findTransferPublic, listTransfers, toPublicRow } from "./transfer-query.js";
 import { removeTransfer } from "./gc.js";
 // 复用网页上传那套校验与签发逻辑：MCP 不该有第二套"文件多大算超限"的判断
 import { handle as createUploadIntent } from "../api/upload/init.js";
@@ -207,7 +207,8 @@ async function confirmUploadTool(args, ctx) {
 async function getTransfer(args, { env }) {
   const code = String(args.code || "").trim();
   if (!code) throw new Error("缺少 code");
-  const row = await findTransfer(getDb(env), code);
+  // 匿名也能调这个工具：只取公开字段，别把 uploader_ip / note / blob_key 带出去
+  const row = await findTransferPublic(getDb(env), code);
   if (!row) throw new Error(`找不到短码 ${code}`);
   return toPublicRow(row);
 }

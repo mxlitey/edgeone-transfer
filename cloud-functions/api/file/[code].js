@@ -3,7 +3,7 @@ import { getBlobStore } from "../../lib/blob.js";
 import { getConfig } from "../../lib/config.js";
 import { removeTransfer } from "../../lib/gc.js";
 import { isUsable } from "../../lib/transfer-query.js";
-import { json, fail, methodNotAllowed } from "../../lib/http.js";
+import { json, fail, methodNotAllowed, serverError } from "../../lib/http.js";
 
 export async function onRequest({ request, params, env }) {
   if (request.method !== "GET") return methodNotAllowed(["GET"]);
@@ -20,7 +20,7 @@ export async function onRequest({ request, params, env }) {
     .eq("code", code)
     .maybeSingle();
 
-  if (error) return fail(error.message, 500);
+  if (error) return serverError("file", error, "读取失败，请稍后重试");
   if (!row || row.status === "deleted") return fail("文件不存在或已删除", 404);
   if (row.status === "disabled") return fail("该分享已被管理员停用", 410);
 

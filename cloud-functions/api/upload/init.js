@@ -1,10 +1,18 @@
 import { getDb, rpcValue, isMissingFunction } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
-import { getConfig } from "../../lib/config.js";
+import { getConfig, MISSING_SECRET } from "../../lib/config.js";
 import { hashCode, randomCode, randomPasscode } from "../../lib/security.js";
 import { newBlobKey } from "../../lib/files.js";
-import { json, fail, readJson, getIp, methodNotAllowed, originOf } from "../../lib/http.js";
-import { sweepPending } from "../../lib/gc.js";
+import {
+  json,
+  fail,
+  readJson,
+  getIp,
+  methodNotAllowed,
+  originOf,
+  serverError,
+} from "../../lib/http.js";
+import { sweepPending, removeTransfer } from "../../lib/gc.js";
 
 // 每次上传顺带回收几条僵尸上传：不依赖 cron 频率，也不额外占用一次函数调用
 const PIGGYBACK_SWEEP = 3;
@@ -12,6 +20,10 @@ const PIGGYBACK_SWEEP = 3;
 // 短码撞库时换一个重试。概率约 1/10^9，重试纯粹是兜底：
 // 分配与写入都在库里完成，客户端唯一能做的是"再问一次"。
 const CODE_ATTEMPTS = 6;
+
+// 取不到平台 IP 头时全站共用 unknown 桶（见 lib/http.js 的 getIp），
+// 配额放宽到 3 倍，避免平台内部调用或本地开发把正常用户挤掉。
+const UNKNOWN_IP_FACTOR = 3;
 
 /** 内容指纹只接受 64 位十六进制 sha256；大小写与首尾空格在这里归一 */
 function normalizeHash(value) {
@@ -65,7 +77,15 @@ export async function handle({ request, env, waitUntil }, options = {}) {
   // 也不会另起一个桶导致"网页被限了、MCP 还能传"的口径分裂。
   const windowSeconds = options.windowSeconds ?? 600;
   const bucket = options.skipRateLimit ? null : options.bucket || `upload:${ip}`;
-  const limitCount = options.limit ?? 10;
+  const limitCount =
+    (options.limit ?? 10) * (ip === "unknown" && !options.bucket ? UNKNOWN_IP_FACTOR : 1);
+
+  // 提取码要落库的是 sha256(pepper + passcode)，pepper 就是 ADMIN_TOKEN_SECRET。
+  // 没配就明确拒掉，而不是退化成无 pepper 的哈希——那样的记录日后必然比对不上，
+  // 而症状是"提取码永远错误"，比当场报配置错误难查得多。
+  if (needsPasscode && !cfg.tokenSecret) {
+    return fail(MISSING_SECRET, 503);
+  }
 
   const store = getBlobStore(env);
 
@@ -109,7 +129,7 @@ export async function handle({ request, env, waitUntil }, options = {}) {
     const { data, error } = await db.rpc("begin_upload", { ...args, p_code: code });
     if (error) {
       if (isMissingFunction(error)) return fail("服务正在升级，请稍后再试", 503);
-      return fail(`写入记录失败：${error.message}`, 500);
+      return serverError("init", error, "写入记录失败，请稍后再试");
     }
     result = rpcValue(data);
     // 短码冲突就换一个再问；其余结论（成功 / 限流）没有必要重试
@@ -141,9 +161,15 @@ export async function handle({ request, env, waitUntil }, options = {}) {
       });
       uploadUrl = created?.url || null;
     } catch (error) {
-      return fail(`签发上传地址失败：${error.message}`, 500);
+      uploadUrl = null;
+      console.error(`[init] 签发上传地址失败：${error?.message || error}`);
     }
-    if (!uploadUrl) return fail("签发上传地址失败", 500);
+    if (!uploadUrl) {
+      // 记录已经写进库了，但它对应的上传地址从来没有发给任何人 —— 不回收的话
+      // 这条 pending 要等 20 分钟才被 sweepPending 捡走，中间一直占着一行。
+      await removeTransfer(db, store, { id: result.file_id, blob_key: finalBlobKey });
+      return fail("签发上传地址失败，请重试", 500);
+    }
   }
 
   // 兜底等待（不阻塞结果正确性，只是让回收尽量完成）

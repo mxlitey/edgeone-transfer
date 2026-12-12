@@ -18,8 +18,34 @@ export function newBlobKey() {
  *
  * 为什么要过保留期这道闸：上传是"先建 files 行、再建 transfers 行"，
  * 中间那一瞬文件确实没有引用者。不设闸就会把正在上传的文件删掉。
+ *
+ * 为什么循环：单轮只取 limit 条，cron 一天跑一次，超过 limit 的积压会永远
+ * 排在队尾（每轮都从最老的 100 条开始，删完才轮到后面的）。所以一轮之内
+ * 连续跑几遍，直到某一遍不满批、或者时间预算用完为止。
  */
-export async function sweepOrphanFiles(db, store, limit = 100) {
+const DROP_BATCH = 100;
+const MAX_PASSES = 5;
+const PASS_BUDGET_MS = 60_000;
+
+export async function sweepOrphanFiles(db, store, limit = DROP_BATCH) {
+  const started = Date.now();
+  let total = 0;
+  let scannedTotal = 0;
+
+  for (let pass = 0; pass < MAX_PASSES; pass += 1) {
+    const one = await sweepOrphanFilesOnce(db, store, limit);
+    if (one.skipped) return { ...one, removed: total, scanned: scannedTotal };
+    scannedTotal += one.scanned || 0;
+    total += one.removed || 0;
+    // 不满批说明已经清干净，或没有可删的
+    if ((one.removed || 0) < limit) break;
+    if (Date.now() - started > PASS_BUDGET_MS) break;
+  }
+
+  return { scanned: scannedTotal, removed: total };
+}
+
+async function sweepOrphanFilesOnce(db, store, limit) {
   const now = new Date().toISOString();
   const { data: rows, error } = await db
     .from("files")

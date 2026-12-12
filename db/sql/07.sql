@@ -1,4 +1,4 @@
--- schema.sql 第 7/8 段 · 共 22634 字符 · 源文件指纹 37f963241a43
+-- schema.sql 第 7/8 段 · 共 23583 字符 · 源文件指纹 cc6f063073e0
 -- 由 db/split.mjs 生成，请勿直接修改；改 schema.sql 后执行 npm run db:split
 
 
@@ -140,10 +140,3 @@ begin
   return json_build_object('ok', true, 'removed', v_removed, 'files', v_files);
 end;
 $$;
-
--- ============================================================
--- 数据访问策略
--- 表默认仅服务端私钥可访问；浏览器一律走 Cloud Functions。
--- 这里显式撤销匿名角色权限，避免误开放。
--- ============================================================
-alter table public.transfers enable row level security;

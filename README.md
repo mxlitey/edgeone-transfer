@@ -84,12 +84,12 @@ npm run db:check   # 校验 db/sql 与 schema.sql 是否同步（比对指纹）
 
 | 变量 | 必填 | 说明 |
 |---|---|---|
-| `ADMIN_PASSWORD` | 是 | 管理后台密码，同时作为提取码哈希的 pepper |
-| `ADMIN_TOKEN_SECRET` | 否 | 管理令牌签名密钥，缺省沿用 `ADMIN_PASSWORD` |
+| `ADMIN_PASSWORD` | 是 | 管理后台登录密码。**只用于登录**，改它不影响已发出的链接 |
+| `ADMIN_TOKEN_SECRET` | 是 | 管理令牌签名密钥，同时也是提取码哈希的 pepper。**改它会让所有已发出的提取码失效**（历史链接的提取码会一律提示"提取码错误"）。没配时，带提取码的上传/下载与后台登录都返回 503，不会降级成"无 pepper 的哈希" |
 | `TRANSFER_API_KEYS` | 否 | 逗号分隔的 API Key。不配置也能用：不带 Key 时 MCP 匿名可用、与网页共用限流，只是无法列表与删除 |
 | `BLOB_STORE_NAME` | 否 | Blob 命名空间，默认 `transfers`，首次调用自动创建 |
 | `APP_BASE_URL` | 否 | 分享链接的域名前缀，例如 `https://file.example.com`。**绑定了自定义域名就建议配上**：函数的 `request.url` 是平台回源域名，不配的话分享链接可能落到内部域名上 |
-| `CRON_SECRET` | 否 | 配置后定时清理接口需带 `x-cron-secret` 头 |
+| `CRON_SECRET` | 否 | **已弃用**：平台的定时任务带不了自定义请求头，配了它会让每天的清理一直 401。清理接口现在用"一小时最多一次"的库内闸门防滥用，这个变量不再读取 |
 
 ### 3. 发布
 
