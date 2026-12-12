@@ -29,3 +29,17 @@ export function rpcValue(data) {
 export function isMissingFunction(error) {
   return error?.code === "PGRST202";
 }
+
+/**
+ * 权限不足（Postgres 42501 / PostgREST 透传）。
+ *
+ * 典型来源：`db/sql/08.sql` 里那句 `revoke execute ... from public` 执行了，
+ * 但没有把执行权显式授给 PostgREST 实际使用的角色 —— 于是每个 RPC 都变成
+ * "permission denied for function xxx"。
+ *
+ * 单独识别它的理由：这类故障看起来像"数据库坏了"或"函数没建"，
+ * 实际只是少了一句 grant。错误码明确，就别让人去猜。
+ */
+export function isPermissionDenied(error) {
+  return error?.code === "42501" || /permission denied/i.test(error?.message || "");
+}

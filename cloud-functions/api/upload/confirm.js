@@ -1,4 +1,4 @@
-import { getDb, rpcValue, isMissingFunction } from "../../lib/db.js";
+import { getDb, rpcValue, isMissingFunction, isPermissionDenied } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
 import { getConfig } from "../../lib/config.js";
 import { json, fail, readJson, methodNotAllowed, originOf, serverError } from "../../lib/http.js";
@@ -67,6 +67,10 @@ export async function handle({ request, env }) {
   });
   if (confirmed.error) {
     if (isMissingFunction(confirmed.error)) return fail("服务正在升级，请稍后再试", 503);
+    if (isPermissionDenied(confirmed.error)) {
+      console.error(`[confirm] 库函数执行权缺失：${confirmed.error.message}`);
+      return fail("数据库权限未就绪：请按 db/sql/08.sql 末尾的说明为应用角色授权", 503);
+    }
     return serverError("confirm", confirmed.error, "确认失败，请稍后重试");
   }
 

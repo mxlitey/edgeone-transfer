@@ -1,5 +1,4 @@
--- schema.sql 第 8/8 段 · 共 23583 字符 · 源文件指纹 cc6f063073e0
--- 由 db/split.mjs 生成，请勿直接修改；改 schema.sql 后执行 npm run db:split
+-- 第 8/8 段 · 源指纹 0d739cd5cbbd · 勿直接改，改 schema.sql 后跑 npm run db:split
 
 
 
@@ -30,10 +29,16 @@ revoke execute on all functions in schema public from public;
 -- 有人用别的角色跑 DDL 时要各自执行一次）。
 alter default privileges in schema public revoke execute on functions from public;
 
--- 执行后必须自测一次上传 / 下载 / 后台列表：
--- 若全部 503，说明 PostgREST 连接用的角色不是这批函数的 owner，
--- 需要显式授权给那个角色（用控制台里看到的角色名替换 <role>）：
+-- 执行后必须自测一次上传 / 下载 / 后台列表。
+--
+-- 若上传报「写入记录失败」、后台登录报 503，就是这个坑：PostgREST 用的角色
+-- 不是这批函数的 owner，revoke 之后它连执行权也没了（报 42501 permission denied）。
+-- 先把角色找出来（找 application_name 不是 psql/console 的那些，通常是连接池）：
+--   select usename, application_name, count(*) from pg_stat_activity
+--    where usename is not null group by 1,2 order by 1;
+-- 再授权（role 换成上面查到的 usename）：
 --   grant execute on all functions in schema public to <role>;
--- 回滚成默认状态（等于没做这次加固）：
+--
+-- 图省事的临时恢复（等于没做这次加固，但立刻可用）：
 --   grant execute on all functions in schema public to public;
 -- 不加任何 policy = 对 anon / authenticated 全部拒绝，仅 secret key 可用

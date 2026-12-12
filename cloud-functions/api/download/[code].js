@@ -1,4 +1,4 @@
-import { getDb } from "../../lib/db.js";
+import { getDb, isPermissionDenied } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
 import { getConfig, MISSING_SECRET } from "../../lib/config.js";
 import { hashCode, normalizePasscode, isPasscodeShape } from "../../lib/security.js";
@@ -107,6 +107,8 @@ async function requestDownload(db, { code, passcodeHash, ip }) {
     // 其余错误（网络中断、库不可用）照实记为 5xx，别伪装成 404 或"正在升级"。
     if (error.code === "PGRST202") return null;
     console.error(`[download] request_download 调用失败 ${error.code || ""}：${error.message}`);
+    // 权限不足是配置问题（revoke 后没 grant），不是数据库故障，要说清楚
+    if (isPermissionDenied(error)) return { ok: false, reason: "no_permission" };
     return { ok: false, reason: "db_error" };
   }
 
@@ -135,6 +137,8 @@ function denyFast(result, { db, env }) {
       return fail("该链接的提取码尝试次数过多，请 10 分钟后再试", 429);
     case "pending":
       return handleStalePending(result, { db, env });
+    case "no_permission":
+      return fail("数据库权限未就绪：请按 db/sql/08.sql 末尾的说明为应用角色授权", 503);
     case "db_error":
       return fail("服务暂时不可用，请稍后再试", 500);
     default:

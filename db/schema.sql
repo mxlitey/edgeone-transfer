@@ -323,17 +323,11 @@ $$;
 -- 以下函数把"读—判—写"压进一次往返，理由见 PROJECT_MAP.md「往返账本」。
 
 -- ------------------------------------------------------------
--- 上传：限流 → 内容去重 → 登记文件 → 建分享记录
--- deduped=true 时不必再签发上传地址，客户端直接用分享短码。
---
--- 秒传命中要四个条件同时成立：指纹相同、大小相同、没过保留期，
--- 且那行字节已有 ready 记录在引用。最后一条排除"另一条上传还在半路上"
--- 的文件行——本函数先建 files 行再等 PUT，这中间命中它会得到一条
--- 打开就是坏的 ready 链接。存在性按 blob_key 查（有索引），file_id 没有索引。
---
--- 并发由唯一索引裁决后手，后手读回对方那行，但仍要看它有没有 ready 记录；
--- 不算秒传也行：沿用同一个 blob_key，同样的字节 PUT 到同一个键，内容一致。
--- ------------------------------------------------------------
+-- 上传：限流 → 内容去重 → 登记文件 → 建分享记录；秒传命中则不签发上传地址。
+-- 秒传要四个条件同时成立：指纹、大小、未过期、该 blob_key 已有 ready 记录在
+-- 引用（第四条排除"另一条上传还在半路"）；存在性按 blob_key 查，有索引。
+-- 为什么这么判、并发怎么兜底，见 PROJECT_MAP.md §4 / §10。
+-- ⚠ 本函数已贴近 4000 字符，加注释先看 npm run db:split 报的余量。
 create or replace function public.begin_upload(
   p_code text,
   p_blob_key text,
@@ -699,10 +693,16 @@ revoke execute on all functions in schema public from public;
 -- 有人用别的角色跑 DDL 时要各自执行一次）。
 alter default privileges in schema public revoke execute on functions from public;
 
--- 执行后必须自测一次上传 / 下载 / 后台列表：
--- 若全部 503，说明 PostgREST 连接用的角色不是这批函数的 owner，
--- 需要显式授权给那个角色（用控制台里看到的角色名替换 <role>）：
+-- 执行后必须自测一次上传 / 下载 / 后台列表。
+--
+-- 若上传报「写入记录失败」、后台登录报 503，就是这个坑：PostgREST 用的角色
+-- 不是这批函数的 owner，revoke 之后它连执行权也没了（报 42501 permission denied）。
+-- 先把角色找出来（找 application_name 不是 psql/console 的那些，通常是连接池）：
+--   select usename, application_name, count(*) from pg_stat_activity
+--    where usename is not null group by 1,2 order by 1;
+-- 再授权（role 换成上面查到的 usename）：
 --   grant execute on all functions in schema public to <role>;
--- 回滚成默认状态（等于没做这次加固）：
+--
+-- 图省事的临时恢复（等于没做这次加固，但立刻可用）：
 --   grant execute on all functions in schema public to public;
 -- 不加任何 policy = 对 anon / authenticated 全部拒绝，仅 secret key 可用

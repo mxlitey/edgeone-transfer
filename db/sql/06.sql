@@ -1,5 +1,4 @@
--- schema.sql 第 6/8 段 · 共 23583 字符 · 源文件指纹 cc6f063073e0
--- 由 db/split.mjs 生成，请勿直接修改；改 schema.sql 后执行 npm run db:split
+-- 第 6/8 段 · 源指纹 0d739cd5cbbd · 勿直接改，改 schema.sql 后跑 npm run db:split
 
 
 

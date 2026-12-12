@@ -146,8 +146,14 @@ function packUnits(units, max) {
   return chunks;
 }
 
+// 每段开头都会加一行表头，而粘贴时它也算长度——所以真正能装语句的额度要先把
+// 它扣掉。之前没扣：段文件实际 4108 字符、日志却写着"上限 4000"，这个标称值
+// 是假的（和"注释说撤销了其实没撤"同一类问题）。
+const HEADER_RESERVE = 90;
+const BUDGET = MAX - HEADER_RESERVE;
+
 const units = splitStatements(source);
-const chunks = packUnits(units, MAX);
+const chunks = packUnits(units, BUDGET);
 
 // 单条语句无法再切：一条 create function 就是一个执行单位。
 // 如果它本身就超了上限，只能改函数（或删注释），所以这里必须报出来，
@@ -177,7 +183,7 @@ if (CHECK_ONLY) {
     process.exit(1);
   }
   const first = readFileSync(join(OUT_DIR, files[0]), "utf8");
-  if (!first.includes(`源文件指纹 ${hash}`)) {
+  if (!first.includes(`源指纹 ${hash}`)) {
     console.error(`✗ db/sql 已过期（schema.sql 指纹 ${hash}），请重新执行 npm run db:split`);
     process.exit(1);
   }
@@ -192,7 +198,8 @@ let index = 0;
 for (const chunk of chunks) {
   index += 1;
   const name = `${String(index).padStart(2, "0")}.sql`;
-  const header = `-- schema.sql 第 ${index}/${chunks.length} 段 · 共 ${source.length} 字符 · 源文件指纹 ${hash}\n-- 由 db/split.mjs 生成，请勿直接修改；改 schema.sql 后执行 npm run db:split\n\n`;
+  // 表头压成一行：它算在每段的长度里，写三行等于白占 45 个字符的额度。
+  const header = `-- 第 ${index}/${chunks.length} 段 · 源指纹 ${hash} · 勿直接改，改 schema.sql 后跑 npm run db:split\n\n`;
   writeFileSync(join(OUT_DIR, name), header + chunk, "utf8");
 }
 
@@ -201,10 +208,10 @@ const sizes = readdirSync(OUT_DIR)
   .map((file) => `${file}: ${readFileSync(join(OUT_DIR, file), "utf8").length}`);
 console.log(`✓ 已切成 ${chunks.length} 段（上限 ${MAX} 字符，源文件 ${source.length} 字符，指纹 ${hash}）`);
 for (const line of sizes) console.log(`  ${line}`);
-console.log(`  单条语句最大：${largestName} ${largest.length} 字符`);
-if (largest.length > MAX) {
+console.log(`  单条语句最大：${largestName} ${largest.length} 字符（含表头后余量 ${BUDGET - largest.length}）`);
+if (largest.length > BUDGET) {
   console.warn(
-    `⚠ ${largestName} 单条就有 ${largest.length} 字符，超过上限 ${MAX}，它自己占一段且仍然贴不进去`,
+    `⚠ ${largestName} 单条就有 ${largest.length} 字符，超过可用额度 ${BUDGET}，它自己占一段且仍然贴不进去`,
   );
   console.warn("  对策：把编辑器上限调到 ≥ 该值，或删掉该函数里的注释再切");
 }

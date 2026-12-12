@@ -1,4 +1,4 @@
-import { getDb, rpcValue, isMissingFunction } from "../../lib/db.js";
+import { getDb, rpcValue, isMissingFunction, isPermissionDenied } from "../../lib/db.js";
 import { getBlobStore } from "../../lib/blob.js";
 import { getConfig, MISSING_SECRET } from "../../lib/config.js";
 import { hashCode, randomCode, randomPasscode } from "../../lib/security.js";
@@ -129,6 +129,12 @@ export async function handle({ request, env, waitUntil }, options = {}) {
     const { data, error } = await db.rpc("begin_upload", { ...args, p_code: code });
     if (error) {
       if (isMissingFunction(error)) return fail("服务正在升级，请稍后再试", 503);
+      // 权限不足要说清楚：症状是"写入记录失败"，但原因其实是 08.sql 里那句
+      // revoke 之后没有把执行权授给 PostgREST 的角色，少一句 grant。
+      if (isPermissionDenied(error)) {
+        console.error(`[init] 库函数执行权缺失：${error.message}`);
+        return fail("数据库权限未就绪：请按 db/sql/08.sql 末尾的说明为应用角色授权", 503);
+      }
       return serverError("init", error, "写入记录失败，请稍后再试");
     }
     result = rpcValue(data);

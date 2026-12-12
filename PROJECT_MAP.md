@@ -124,7 +124,7 @@ edgeone-transfer/
 
 ### 分段落点
 
-`db/sql/` 按控制台单次执行长度上限（约 4000 字符）切分，切点跟着函数大小漂移，所以**不要记"第几段是哪个函数"**，改了 `schema.sql` 就 `npm run db:split` 重新看。当前最大单条是 `begin_upload`（约 3.8k 字符），接近上限；再往里加代码要留意它会撞线。
+`db/sql/` 按控制台单次执行长度上限（4000 字符）切分，切点跟着函数大小漂移，所以**不要记"第几段是哪个函数"**，改了 `schema.sql` 就 `npm run db:split` 重新看。上限是**含段首表头的整段长度**，`split.mjs` 会预留表头再把语句装进去——这个扣除是后补的，之前段文件实际到过 4108 字符而日志写着"上限 4000"，标称值撒谎比超限更难查。当前最大单条是 `begin_upload`（3904 字符），余量只剩几十字符；再往里加注释它会撞线，`npm run db:split` 会把余量打出来。
 
 ## 5. HTTP 接口
 
@@ -172,7 +172,7 @@ edgeone-transfer/
 | 文件 | 导出 | 职责 | 被谁引用 |
 |---|---|---|---|
 | `config.js` | `getConfig(env)` `MISSING_SECRET` | 常量与配置：25MB、24h、上传 URL 15 分钟、pending 窗口 +5 分钟、API Keys 解析。`tokenSecret` **只读 `ADMIN_TOKEN_SECRET`**，为空时依赖它的路径一律 503 | 几乎所有 api |
-| `db.js` | `getDb` `rpcValue` `isMissingFunction` | PostgREST 客户端；RPC 返回有时是数组有时是对象，`rpcValue` 统一取出；`isMissingFunction` 识别 PGRST202 | 全部 |
+| `db.js` | `getDb` `rpcValue` `isMissingFunction` `isPermissionDenied` | PostgREST 客户端；RPC 返回有时是数组有时是对象，`rpcValue` 统一取出；`isMissingFunction` 识别 PGRST202；`isPermissionDenied` 识别 42501（revoke 后没 grant 的指纹） | 全部 |
 | `blob.js` | `getBlobStore` | Blob 存储实例（命名空间默认 `transfers`） | init/confirm/download/file/cron/gc |
 | `http.js` | `json` `fail` `readJson` `getIp` `methodNotAllowed` `originOf` `serverError` | 响应与请求工具；`getIp` **只认 `eo-connecting-ip`**，取不到落 `unknown`；`serverError` 把库错误留在日志、对外只回通用文案；`originOf` 决定分享链接域名（优先边缘透传 origin，其次 `APP_BASE_URL`） | 全部 api |
 | `security.js` | `randomCode` `randomPasscode` `normalizePasscode` `isPasscodeShape` `hashCode` `safeEqual` `signAdminToken` `verifyAdminToken` `requireAdmin` `PASSCODE_LENGTH` | 短码/提取码生成、哈希（pepper = **`ADMIN_TOKEN_SECRET`，唯一来源**）、管理令牌（同一密钥，不回退登录密码） | 各 api |
@@ -278,7 +278,7 @@ PostgREST 每次调用 = 一次 HTTPS 往返，边缘到库跨区域，延迟随
 
 **客户端 IP 只认 `eo-connecting-ip`。** 曾经按 `eo-connecting-ip` → `cf-connecting-ip` → `x-real-ip` → `x-forwarded-for` 回退，后三个客户端可自写；一旦边缘没覆盖它们，换个头的值就是新身份，上传配额与提取码限流一起失效。实测 EdgeOne 会覆盖这些头，但代码不该依赖"平台恰好覆盖了"。取不到落 `unknown` 桶，调用方对 `unknown` 放宽 3 倍配额。
 
-**库函数默认对 PUBLIC 可执行。** `create function` 会把 `EXECUTE` 授给 `PUBLIC`，而这批函数全是 `security definer`——绕过 RLS。表开 RLS 只挡"直接读写表"，挡不住 RPC。所以 `schema.sql` 末尾有 `revoke execute on all functions in schema public from public`（用 `PUBLIC` 而不是 `anon`/`authenticated`，后两个角色在 Makers 的库里不存在）。执行后要自测一次：若全部 503，说明 PostgREST 的角色不是函数 owner，需 `grant execute ... to <role>`。
+**库函数默认对 PUBLIC 可执行。** `create function` 会把 `EXECUTE` 授给 `PUBLIC`，而这批函数全是 `security definer`——绕过 RLS。表开 RLS 只挡"直接读写表"，挡不住 RPC。所以 `schema.sql` 末尾有 `revoke execute on all functions in schema public from public`（用 `PUBLIC` 而不是 `anon`/`authenticated`，后两个角色在 Makers 的库里不存在）。**线上真踩过这个坑**：revoke 之后上传报「写入记录失败」、后台登录报 503，而 `GET /api/file/<code>` 照常 200——这个指纹（表查询正常、所有 RPC 报 42501）就是"少了一句 grant"，因为 PostgREST 连接的角色不是函数 owner。角色用 `select usename, application_name, count(*) from pg_stat_activity where usename is not null group by 1,2` 查（`application_name` 不是 `psql`/`console` 的那些，通常是连接池），再 `grant execute on all functions in schema public to <role>`。代码侧现在能自解释：`isPermissionDenied` 把这类错误回 **503 并指向 `db/sql/08.sql` 末尾**，而不是笼统的"写入记录失败"。
 
 **推送前必须 `npm run check`。** 它跑的是 `edgeone makers generate-routes`，会校验套餐约束。`edgeone validate` 只查 JSON 结构，**不查套餐限制**——拿它当构建预演会漏掉真正的拦截点。
 

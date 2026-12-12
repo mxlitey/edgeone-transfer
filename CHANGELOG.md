@@ -18,6 +18,31 @@
 
 **执行后必须自测一次上传/下载/后台列表**：若全部 503，说明 PostgREST 角色不是函数 owner，需按 `db/sql/08.sql` 末尾的提示 `grant execute ... to <role>`。
 
+### 事故与修复：`revoke` 之后全部 RPC 报 42501
+
+上面那个"自测一次"执行完就立刻应验了：上传提示「写入记录失败」，后台登录 503。
+
+指纹很干净——`GET /api/file/<code>` 照常 200，`POST /api/upload/init` 500，`POST /api/admin/login` 503。表查询走 PostgREST 正常、只有 RPC 挂，说明不是库挂了，是**函数执行权**没了：`revoke ... from public` 把除 owner 之外的所有角色一起撤了，而 PostgREST 连接的角色不是这批 `security definer` 函数的 owner。`security definer` 只管"函数内部以谁的身份访问表"，管不了"谁能调它"——那道检查发生在函数入口。
+
+恢复就一句：
+
+```sql
+select usename, application_name, count(*) from pg_stat_activity
+ where usename is not null group by 1,2 order by 1;   -- 找连接池那个角色
+grant execute on all functions in schema public to <role>;
+```
+
+代码侧补了三处，让这个故障自己说清原因，而不是让人从"写入记录失败"倒推：
+
+- `lib/db.js` 新增 `isPermissionDenied`（`42501` 或 `permission denied` 文案）。
+- `upload/init.js`、`upload/confirm.js`、`download/[code].js` 识别后回 **503** 并写明「请按 `db/sql/08.sql` 末尾的说明为应用角色授权」。503（配置没到位）与 500（真故障）分开，免得把配置问题当成数据库故障去查。
+
+### 修复：切分额度算错了 108 个字符
+
+`split.mjs` 的 `packUnits` 只保证"语句拼接后 ≤ 4000"，**没扣每段的表头**，于是 `01/03/05.sql` 实际是 4108 / 4093 / 4023 字符，日志却一直写着"上限 4000"。现在预留 `HEADER_RESERVE` 再把语句装进去，表头也压成一行；每段（含表头）都真的 ≤ 4000，`06.sql` 那类贴不进去的风险随之消失。
+
+日志同时打出**含表头后的余量**：`begin_upload` 是 3904 字符，余量只剩几十——它的头注释因此收敛到五行，四条件与"按 `blob_key` 查"的结论留下，推导过程挪到 `PROJECT_MAP.md` §4/§10。
+
 ### 修复：定时清理从上线起就没成功执行过
 
 `cleanup.js` 只认 `x-cron-secret` 头，而 `edgeone.json` 的 `schedules` 按官方文档**只能带 `path` / `method` / `payload` / `timezone`，带不了自定义请求头**。也就是说 `CRON_SECRET` 一配，平台每天 02:00 那次调用必然 401——过期记录清理只靠 init 的 piggyback（每次 3 条）和有人打开链接时的就地回收在撑，孤儿对账一次没跑过。
