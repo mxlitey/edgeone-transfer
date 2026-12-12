@@ -706,23 +706,38 @@ alter default privileges in schema public revoke execute on functions from publi
 -- 图省事的临时恢复（等于没做这次加固，但立刻可用）：
 --   grant execute on all functions in schema public to public;
 --
--- 不想逐个确认角色时，可以一次授给库里所有非系统角色（单租户部署适用）：
---   do $$
---   declare r record;
---   begin
---     for r in select rolname from pg_roles where rolname not like 'pg\_%' loop
---       execute format('grant execute on all functions in schema public to %I', r.rolname);
---     end loop;
---   end $$;
+-- 恢复执行权时别猜角色，认连接池：客户端根本不直连库，全部经 Supavisor 转发，
+-- 所以 pg_stat_activity 里 application_name 为 Supavisor 的那个 usename 就是
+-- PostgREST 每条请求的 effective role（本部署是 pgdb_<id>_authenticator）。
 --
--- 恢复之后还剩两件事，别当成收尾了：
--- 1) 上面那个循环是按"所有非系统角色"整轮授的。库里若还有别的角色（报表、
---    调试、旧应用），它们现在也能调 admin_transfers_page —— 那支函数会吐出
---    passcode_plain 明文提取码与 uploader_ip。确认办法：看 application_name
---    是 PostgREST 的那个 usename，只留它，其余 revoke 掉。
--- 2) 新函数不会自动带上这个授权。上面 alter default privileges 把新函数的
---    EXECUTE 从 PUBLIC 撤了，却没有对应的 grant —— 所以下次往本文件里加函数，
---    部署后只有那一支回 42501，已存在的一个都不受影响。补一句即可（role 换成
---    确认过的名字）：
---      alter default privileges in schema public grant execute on functions to <role>;
+-- 有一个不需要查库就能确定的证据：revoke 之后 RPC 报 42501 —— owner 对自己的
+-- 函数有隐含 EXECUTE、撤不掉，所以报错的那个角色必然不是 owner。
+do $$
+declare v_role text;
+begin
+  select usename into v_role
+    from pg_stat_activity
+   where usename is not null
+     and application_name like 'Supavisor%'
+   order by (application_name = 'Supavisor') desc
+   limit 1;
+
+  if v_role is null then
+    raise notice '没找到 Supavisor 的连接角色，跳过授权；请按本段末尾的手工 grant 处理';
+    return;
+  end if;
+
+  execute format('grant execute on all functions in schema public to %I', v_role);
+  -- 新函数也要跟上：上面 alter default privileges 只撤了 PUBLIC 的授权，没有
+  -- 对应的 grant。少了这一句，下次加函数时只有新加那一支回 42501、已存在的全好，
+  -- 这种"单接口坏"比全站故障更难联。
+  execute format(
+    'alter default privileges in schema public grant execute on functions to %I', v_role
+  );
+  raise notice '函数执行权已授给 %（含以后新建的函数）', v_role;
+end $$;
+
+-- 手工恢复（DO 块没跑或不想用它时）：
+--   grant execute on all functions in schema public to <role>;
+--   alter default privileges in schema public grant execute on functions to <role>;
 -- 不加任何 policy = 对 anon / authenticated 全部拒绝，仅 secret key 可用
