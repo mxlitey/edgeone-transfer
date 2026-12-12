@@ -1,4 +1,4 @@
--- 第 8/8 段 · 源指纹 0d739cd5cbbd · 勿直接改，改 schema.sql 后跑 npm run db:split
+-- 第 8/8 段 · 源指纹 0d207fe90732 · 勿直接改，改 schema.sql 后跑 npm run db:split
 
 
 
@@ -41,4 +41,13 @@ alter default privileges in schema public revoke execute on functions from publi
 --
 -- 图省事的临时恢复（等于没做这次加固，但立刻可用）：
 --   grant execute on all functions in schema public to public;
+--
+-- 不想逐个确认角色时，可以一次授给库里所有非系统角色（单租户部署适用）：
+--   do $$
+--   declare r record;
+--   begin
+--     for r in select rolname from pg_roles where rolname not like 'pg\_%' loop
+--       execute format('grant execute on all functions in schema public to %I', r.rolname);
+--     end loop;
+--   end $$;
 -- 不加任何 policy = 对 anon / authenticated 全部拒绝，仅 secret key 可用
